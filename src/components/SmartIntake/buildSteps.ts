@@ -1,9 +1,9 @@
 import { format } from 'date-fns';
 import type { IntakeForm, IntakeSearch, IntakeSection, WizardStep } from './types';
-import { fieldKind, formatValue } from './fieldRules';
+import { fieldKind, formatValue, HIDDEN_INSURANCE_CODES } from './fieldRules';
 
 /** Token-bound calls the steps make. `signConsent` records a consent signed for the link's visit. */
-export type IntakeSearches = { drugs: IntakeSearch; payers: IntakeSearch; signConsent: (consentFormId: string, signature: string) => Promise<void>; /** Set for an intake session: reads a required consent form's text through the link. */ consentContent?: (consentFormId: string) => Promise<Record<string, unknown>[]> };
+export type IntakeSearches = { drugs: IntakeSearch; payers: IntakeSearch; signConsent: (consentFormId: string, signature: string) => Promise<void>; /** Set for an intake session: reads a required consent form's text through the link. */ consentContent?: (consentFormId: string) => Promise<Record<string, unknown>[]>; /** Set for an intake session: files the signed PDF to the patient's documents through the link. */ fileConsent?: (patientId: string, title: string, file: File) => Promise<void> };
 
 /** Demographics fields the chart can pre-fill, keyed by field code (labels are the practice's). */
 function demographicsDefaults(form: IntakeForm): Record<string, string> {
@@ -59,7 +59,8 @@ function buildStep(section: IntakeSection, form: IntakeForm, searches: IntakeSea
         kind: 'form',
         code,
         label,
-        fields: section.fields.map((f) => {
+        // Policy holder name / date of birth aren't asked any more (Effective From / To replace them).
+        fields: section.fields.filter((f) => !(code === 'Insurance' && HIDDEN_INSURANCE_CODES.has(f.code))).map((f) => {
           const value = onChart.get(f.label.trim().toLowerCase()) || defaults[f.code] || '';
           return { key: `${code}-${f.code}`, code: f.code, label: f.label, type: f.type, options: f.options, value: formatValue(fieldKind(f), value) };
         }),
@@ -75,17 +76,21 @@ function buildStep(section: IntakeSection, form: IntakeForm, searches: IntakeSea
  * left to do); a signature from another visit doesn't count, so that form is still asked for. */
 export function buildSteps(form: IntakeForm, searches: IntakeSearches): WizardStep[] {
   const visitDate = form.appointment.start ? new Date(form.appointment.start) : null;
-  const consentSteps: WizardStep[] = form.consents.filter((consent) => !consent.signed).map((consent) => ({
-    kind: 'consent',
-    label: consent.name,
-    consent,
-    patientId: form.patientId,
-    prefill: { name: `${form.patient.firstName} ${form.patient.lastName}`.trim(), dateOfBirth: form.patient.dateOfBirth },
-    // The signed PDF is filed under this title - one per visit (the portal skips a same-titled
-    // upload), and the console matches it back to the visit's consent by the form-name prefix.
-    documentTitle: visitDate && !Number.isNaN(visitDate.getTime()) ? `${consent.name} - visit ${visitDate.toLocaleDateString('en-US')}` : consent.name,
-    sign: (signature: string) => searches.signConsent(consent.consentFormId, signature),
-    loadContent: searches.consentContent ? () => searches.consentContent!(consent.consentFormId) : undefined
-  }));
+  const consentSteps: WizardStep[] = form.consents.filter((consent) => !consent.signed).map((consent) => {
+    const documentTitle = visitDate && !Number.isNaN(visitDate.getTime()) ? `${consent.name} - visit ${visitDate.toLocaleDateString('en-US')}` : consent.name;
+    return {
+      kind: 'consent',
+      label: consent.name,
+      consent,
+      patientId: form.patientId,
+      prefill: { name: `${form.patient.firstName} ${form.patient.lastName}`.trim(), dateOfBirth: form.patient.dateOfBirth },
+      // The signed PDF is filed under this title - one per visit (an intake session files it
+      // under the same title), and the console matches it back to the visit's consent by the form-name prefix.
+      documentTitle,
+      sign: (signature: string) => searches.signConsent(consent.consentFormId, signature),
+      loadContent: searches.consentContent ? () => searches.consentContent!(consent.consentFormId) : undefined,
+      fileDocument: searches.fileConsent ? (file: File) => searches.fileConsent!(form.patientId, documentTitle, file) : undefined
+    };
+  });
   return [...form.sections.map((section) => buildStep(section, form, searches)), ...consentSteps];
 }

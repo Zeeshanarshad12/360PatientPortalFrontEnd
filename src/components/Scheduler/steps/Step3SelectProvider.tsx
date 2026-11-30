@@ -109,7 +109,7 @@ const Step3SelectProvider: React.FC<Step3Props> = ({
 
   const selectedFacilityId = currentData?.facility?.id;
 
-  // Specialty tabs only for the selected location's providers.
+  // Specialty (taxonomy) tabs only for the selected location's providers, as before.
   useEffect(() => {
     dispatch(
       GetProviderTaxonomiesByPracticeId({
@@ -119,16 +119,9 @@ const Step3SelectProvider: React.FC<Step3Props> = ({
     );
   }, [practiceId, selectedFacilityId, dispatch]);
 
-  // TODO: remove once the taxonomy/provider data flow is verified on QA.
   useEffect(() => {
-    console.log('[Step3] providerTaxonomies response:', providerTaxonomies);
-  }, [providerTaxonomies]);
-
-  useEffect(() => {
-    console.log('[Step3] providers response:', providers);
-  }, [providers]);
-
-  useEffect(() => {
+    // The providers of this practice at the selected location (the original provider API). Slot finding is then sent the chosen
+    // provider's id; the server picks that provider's resource that fits the appointment type.
     dispatch(
       GetProvidersbyPracticeID({
         practiceId,
@@ -203,7 +196,13 @@ const Step3SelectProvider: React.FC<Step3Props> = ({
       }
     });
     const seen = new Map<string, TaxonomyTab>();
-    (Array.isArray(providerTaxonomies) ? providerTaxonomies : []).forEach(
+    // The practice's taxonomy list comes from the legacy call; when it has nothing (e.g. providers set
+    // up only in the scheduler), the tabs come from the listed providers' own taxonomies.
+    const taxonomySource: any[] =
+      Array.isArray(providerTaxonomies) && providerTaxonomies.length > 0
+        ? providerTaxonomies
+        : Array.from(descriptionByCode.keys());
+    taxonomySource.forEach(
       (item: any) => {
         const tab = mapToTaxonomyTab(item, descriptionByCode);
         const key = normalize(tab.label);

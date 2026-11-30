@@ -20,6 +20,14 @@ const initialState = {
   providerScheduleInfoLoading: false,
   providerScheduleInfoError: null,
   providerScheduleInfoRequestId: null as string | null,
+  portalResources: null as any,
+  portalResourcesLoading: false,
+  portalResourcesError: null as string | null,
+  portalResourcesRequestId: null as string | null,
+  portalSlots: null as any,
+  portalSlotsLoading: false,
+  portalSlotsError: null as string | null,
+  portalSlotsRequestId: null as string | null,
   createAppointmentLoading: false,
   createAppointmentError: null,
   createdAppointment: null,
@@ -183,6 +191,78 @@ export const GetProviderLocationScheduleInfo: any = createAsyncThunk(
   }
 );
 
+// Call 1: the resources linked to provider + appointment type + location, grouped by kind
+// (Physician, Tech, Procedure/Testing, Monitor, Room ...). Backend: PatientPortal.GetPortalSlotResources.
+export const GetPortalSlotResources: any = createAsyncThunk(
+  'schedule/getPortalSlotResources',
+  async (
+    data: {
+      practiceId: string | number;
+      locationId: string | number;
+      appointmentTypeId: string | number;
+      providerId?: string | number;
+      resourceId?: string | number;
+    },
+    thunkAPI
+  ) => {
+    try {
+      const res = await apiServicesV2.GetPortalSlotResources(
+        data,
+        'ApiVersion2Req'
+      );
+      if (res?.status === 200) {
+        return res?.data?.result;
+      } else {
+        return thunkAPI.rejectWithValue(
+          res?.data?.message || 'Failed to load resources'
+        );
+      }
+    } catch (error: any) {
+      const errorMessage =
+        error?.response?.data?.message || error?.message || 'An error occurred';
+      SnackbarUtils.error(errorMessage, false);
+      return thunkAPI.rejectWithValue(errorMessage);
+    }
+  }
+);
+
+// Call 2: open slots for the resources the patient selected in call 1 (a group left out, or
+// without a resourceId, means "Any"). Backend: PatientPortal.GetPortalSlotData + the shared availability engine.
+export const FindPortalSlots: any = createAsyncThunk(
+  'schedule/findPortalSlots',
+  async (
+    data: {
+      practiceId: string | number;
+      locationId: string | number;
+      appointmentTypeId: string | number;
+      providerId?: string | number;
+      resourceId?: string | number;
+      picks: Array<{ resourceTypeId: number; resourceId?: number | null }>;
+      dateFrom: string; // YYYY-MM-DD
+      dateTo: string; // YYYY-MM-DD
+      durationMin?: number;
+      count?: number;
+    },
+    thunkAPI
+  ) => {
+    try {
+      const res = await apiServicesV2.FindPortalSlots(data, 'ApiVersion2Req');
+      if (res?.status === 200) {
+        return res?.data?.result;
+      } else {
+        return thunkAPI.rejectWithValue(
+          res?.data?.message || 'Failed to find available times'
+        );
+      }
+    } catch (error: any) {
+      const errorMessage =
+        error?.response?.data?.message || error?.message || 'An error occurred';
+      SnackbarUtils.error(errorMessage, false);
+      return thunkAPI.rejectWithValue(errorMessage);
+    }
+  }
+);
+
 export const CreatePatientAppointment: any = createAsyncThunk(
   'schedule/createPatientAppointment',
   async (data: Record<string, any>, thunkAPI) => {
@@ -201,6 +281,42 @@ export const CreatePatientAppointment: any = createAsyncThunk(
     } catch (error: any) {
       const errorMessage =
         error?.response?.data?.message || error?.message || 'An error occurred';
+      SnackbarUtils.error(errorMessage, false);
+      return thunkAPI.rejectWithValue(errorMessage);
+    }
+  }
+);
+
+// New booking with the resources the patient picked: the server re-checks the time, books it on the
+// resources the search assigned to it (an "Any" group becomes a real resource) and refuses a time that
+// is no longer open. Fills the same createdAppointment state as the older call.
+export const BookPortalAppointment: any = createAsyncThunk(
+  'schedule/bookPortalAppointment',
+  async (data: Record<string, any>, thunkAPI) => {
+    try {
+      const res = await apiServicesV2.BookPortalAppointment(
+        data,
+        'ApiVersion2Req'
+      );
+      const result = res?.data?.result;
+      if (res?.status === 200 && result?.success) {
+        return result;
+      }
+      const message =
+        result?.problems?.[0]?.problemText ||
+        result?.errorCode ||
+        res?.data?.message ||
+        'Failed to book the appointment';
+      SnackbarUtils.error(message, false);
+      return thunkAPI.rejectWithValue(message);
+    } catch (error: any) {
+      const status = error?.response?.status;
+      const errorMessage =
+        status === 409
+          ? 'That time was just taken. Please choose another time.'
+          : error?.response?.data?.message ||
+            error?.message ||
+            'An error occurred';
       SnackbarUtils.error(errorMessage, false);
       return thunkAPI.rejectWithValue(errorMessage);
     }
@@ -444,6 +560,39 @@ const scheduleSlice = createSlice({
         state.providerScheduleInfoLoading = false;
         state.providerScheduleInfoError = action.payload as string;
       })
+      // Resource-aware slot search: the latest request of each call wins.
+      .addCase(GetPortalSlotResources.pending, (state, action) => {
+        state.portalResourcesRequestId = action.meta.requestId;
+        state.portalResourcesLoading = true;
+        state.portalResourcesError = null;
+        state.portalResources = null;
+        state.portalSlots = null;
+      })
+      .addCase(GetPortalSlotResources.fulfilled, (state, action) => {
+        if (action.meta.requestId !== state.portalResourcesRequestId) return;
+        state.portalResourcesLoading = false;
+        state.portalResources = action.payload || null;
+      })
+      .addCase(GetPortalSlotResources.rejected, (state, action) => {
+        if (action.meta.requestId !== state.portalResourcesRequestId) return;
+        state.portalResourcesLoading = false;
+        state.portalResourcesError = action.payload as string;
+      })
+      .addCase(FindPortalSlots.pending, (state, action) => {
+        state.portalSlotsRequestId = action.meta.requestId;
+        state.portalSlotsLoading = true;
+        state.portalSlotsError = null;
+      })
+      .addCase(FindPortalSlots.fulfilled, (state, action) => {
+        if (action.meta.requestId !== state.portalSlotsRequestId) return;
+        state.portalSlotsLoading = false;
+        state.portalSlots = action.payload || null;
+      })
+      .addCase(FindPortalSlots.rejected, (state, action) => {
+        if (action.meta.requestId !== state.portalSlotsRequestId) return;
+        state.portalSlotsLoading = false;
+        state.portalSlotsError = action.payload as string;
+      })
       .addCase(CreatePatientAppointment.pending, (state) => {
         state.createAppointmentLoading = true;
         state.createAppointmentError = null;
@@ -454,6 +603,19 @@ const scheduleSlice = createSlice({
         state.createdAppointment = action.payload || null;
       })
       .addCase(CreatePatientAppointment.rejected, (state, action) => {
+        state.createAppointmentLoading = false;
+        state.createAppointmentError = action.payload as string;
+      })
+      .addCase(BookPortalAppointment.pending, (state) => {
+        state.createAppointmentLoading = true;
+        state.createAppointmentError = null;
+        state.createdAppointment = null;
+      })
+      .addCase(BookPortalAppointment.fulfilled, (state, action) => {
+        state.createAppointmentLoading = false;
+        state.createdAppointment = action.payload || null;
+      })
+      .addCase(BookPortalAppointment.rejected, (state, action) => {
         state.createAppointmentLoading = false;
         state.createAppointmentError = action.payload as string;
       })

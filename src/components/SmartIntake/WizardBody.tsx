@@ -1,5 +1,14 @@
-import { useState } from 'react';
-import { Box, Button, Typography } from '@mui/material';
+import { useEffect, useRef, useState } from 'react';
+import {
+  Box,
+  Button,
+  Dialog,
+  DialogActions,
+  DialogContent,
+  DialogContentText,
+  DialogTitle,
+  Typography
+} from '@mui/material';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import type { SectionStep, SectionSubmission, WizardStep } from './types';
 import { WizardStepper } from './WizardStepper';
@@ -62,6 +71,37 @@ export function WizardBody({
   const [triedSave, setTriedSave] = useState<Record<number, boolean>>({});
   // Sections the patient chose to skip for now (nothing saved for them) - listed on the finish screen.
   const [skipped, setSkipped] = useState<Record<number, boolean>>({});
+  // Steps not yet saved, signed or skipped when Finish was pressed (the dialog lists them); null = no dialog.
+  const [unreviewed, setUnreviewed] = useState<number[] | null>(null);
+
+  // Each new page (step, or the finish screen) starts at its top with its heading focused,
+  // instead of wherever the last one was left scrolled.
+  const topRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const top = topRef.current;
+    if (!top) return;
+    for (let el = top.parentElement; el; el = el.parentElement) {
+      if (
+        el.scrollHeight > el.clientHeight &&
+        /(auto|scroll)/.test(getComputedStyle(el).overflowY)
+      )
+        el.scrollTop = 0;
+    }
+    window.scrollTo(0, 0);
+    top
+      .querySelector<HTMLElement>('[data-step-heading]')
+      ?.focus({ preventScroll: true });
+  }, [current, finished]);
+
+  /** On Finish: every other step must have been saved, signed or skipped. Lists the ones that
+   * weren't and stops; true when all were. */
+  function allReviewed(): boolean {
+    const missing = steps
+      .map((_, i) => i)
+      .filter((i) => i !== current && !completed[i] && !skipped[i] && !signed[i]);
+    if (missing.length) setUnreviewed(missing);
+    return missing.length === 0;
+  }
 
   const skippedLabels = steps
     .filter((_, i) => skipped[i] && !completed[i])
@@ -69,12 +109,14 @@ export function WizardBody({
 
   if (finished) {
     return (
-      <Box sx={{ py: 8, px: 3, textAlign: 'center' }}>
+      <Box ref={topRef} sx={{ py: 8, px: 3, textAlign: 'center' }}>
         <CheckCircleOutlineIcon color="success" sx={{ fontSize: 56, mb: 1 }} />
         <Typography
           variant="h4"
           component="h2"
-          sx={{ mb: 1, fontSize: '1.25rem' }}
+          data-step-heading=""
+          tabIndex={-1}
+          sx={{ mb: 1, fontSize: '1.25rem', outline: 'none' }}
         >
           All done — thank you
         </Typography>
@@ -111,6 +153,7 @@ export function WizardBody({
       setTriedSave((prev) => ({ ...prev, [current]: true }));
       return;
     }
+    if (isLast && !allReviewed()) return;
     setBusy(true);
     try {
       if (step.kind !== 'consent') {
@@ -136,13 +179,14 @@ export function WizardBody({
   const canSkip = step.kind !== 'consent';
   function skip() {
     if (busy) return;
+    if (isLast && !allReviewed()) return;
     setSkipped((prev) => ({ ...prev, [current]: true }));
     if (isLast) setFinished(true);
     else setCurrent((c) => c + 1);
   }
 
   return (
-    <Box>
+    <Box ref={topRef}>
       <WizardStepper
         labels={steps.map((s) => s.label)}
         current={current}
@@ -153,7 +197,12 @@ export function WizardBody({
         <Typography variant="overline" color="text.secondary">
           Step {current + 1} of {steps.length}
         </Typography>
-        <Typography variant="h4" sx={{ mb: 2 }}>
+        <Typography
+          variant="h4"
+          data-step-heading=""
+          tabIndex={-1}
+          sx={{ mb: 2, outline: 'none' }}
+        >
           {step.label}
         </Typography>
 
@@ -218,6 +267,7 @@ export function WizardBody({
             documentTitle={step.documentTitle}
             sign={step.sign}
             loadContent={step.loadContent}
+            fileDocument={step.fileDocument}
             onSignedChange={(isSigned) => {
               const at = current;
               setSigned((prev) => ({ ...prev, [at]: isSigned }));
@@ -279,6 +329,43 @@ export function WizardBody({
             : 'Save & Next'}
         </Button>
       </Box>
+
+      {/* Finish with steps not yet saved, signed or skipped: which ones, and a way straight to the first. */}
+      <Dialog
+        open={!!unreviewed}
+        onClose={() => setUnreviewed(null)}
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Some steps need your review</DialogTitle>
+        <DialogContent>
+          <DialogContentText sx={{ mb: 1 }}>
+            Please save or skip each step before finishing. You haven&apos;t
+            reviewed {unreviewed?.length === 1 ? 'this step' : 'these steps'}:
+          </DialogContentText>
+          <Box component="ul" role="alert" sx={{ m: 0, pl: 3 }}>
+            {(unreviewed ?? []).map((i) => (
+              <li key={i}>
+                <Typography variant="body2">{steps[i]?.label}</Typography>
+              </li>
+            ))}
+          </Box>
+        </DialogContent>
+        <DialogActions>
+          <Button onClick={() => setUnreviewed(null)}>Close</Button>
+          {unreviewed?.length ? (
+            <Button
+              variant="contained"
+              onClick={() => {
+                setCurrent(unreviewed[0]);
+                setUnreviewed(null);
+              }}
+            >
+              Go to {steps[unreviewed[0]]?.label}
+            </Button>
+          ) : null}
+        </DialogActions>
+      </Dialog>
     </Box>
   );
 }

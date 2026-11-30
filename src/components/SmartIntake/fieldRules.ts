@@ -26,11 +26,45 @@ const PHONE_CODES = new Set([
   'PharmacyPhone',
   'EmergencyContactPhone'
 ]);
-const DATE_CODES = new Set(['DateOfBirth', 'PolicyHolderDateOfBirth']);
+const DATE_CODES = new Set([
+  'DateOfBirth',
+  'PolicyHolderDateOfBirth',
+  'EffectiveFrom',
+  'EffectiveTo'
+]);
+/** A policy's coverage dates: unlike a date of birth they may be in the future, and they're picked
+ * from a calendar (as the EHR's Add Insurance dialog) rather than typed. */
+const COVERAGE_DATE_CODES = new Set(['EffectiveFrom', 'EffectiveTo']);
+
+export function isCalendarDate(field: Pick<FormField, 'code'>): boolean {
+  return COVERAGE_DATE_CODES.has(field.code);
+}
+
+/** MM/DD/YYYY -> yyyy-mm-dd (a date input's value); anything else -> ''. */
+export function toIsoDate(value: string): string {
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value.trim());
+  return m ? `${m[3]}-${m[1]}-${m[2]}` : '';
+}
+
+/** Insurance fields no longer asked (Effective From / To replace them), even where the practice's
+ * catalog still has them switched on - as in Summit Connect's intake. */
+export const HIDDEN_INSURANCE_CODES: ReadonlySet<string> = new Set([
+  'PolicyHolderName',
+  'PolicyHolderDateOfBirth'
+]);
+
 const NAME_CODES = new Set([
   'FullLegalName',
   'EmergencyContactName',
   'PolicyHolderName'
+]);
+
+/** Identity fields the patient can see but not change on the intake form (they come from the chart). */
+export const LOCKED_CODES = new Set([
+  'FullLegalName',
+  'Phone',
+  'Email',
+  'DateOfBirth'
 ]);
 
 export function fieldKind(field: Pick<FormField, 'code' | 'type'>): FieldKind {
@@ -170,7 +204,11 @@ const ZIP = /^\d{5}(-\d{4})?$/;
 // name the Console saved ("Nadeem 2") isn't rejected when the patient confirms it on the intake form.
 const NAME_CHARS = /^[.,_\-\\'@\sa-zA-Z0-9]+$/;
 
-function dateError(value: string, label: string): string | null {
+function dateError(
+  value: string,
+  label: string,
+  allowFuture = false
+): string | null {
   const m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(value);
   if (!m) return 'Enter the date as MM/DD/YYYY.';
   const [month, day, year] = [Number(m[1]), Number(m[2]), Number(m[3])];
@@ -182,7 +220,8 @@ function dateError(value: string, label: string): string | null {
   )
     return 'Enter a valid date.';
   if (year < 1900) return 'Enter a valid date.';
-  if (date.getTime() > Date.now()) return `${label} can't be in the future.`;
+  if (!allowFuture && date.getTime() > Date.now())
+    return `${label} can't be in the future.`;
   return null;
 }
 
@@ -201,7 +240,7 @@ function formatError(field: FormField, value: string): string | null {
         ? null
         : 'Enter a valid ZIP code to fill in the state.';
     case 'date':
-      return dateError(value, field.label);
+      return dateError(value, field.label, COVERAGE_DATE_CODES.has(field.code));
     case 'email':
       return EMAIL.test(value) ? null : "Email doesn't look right.";
     case 'name':
@@ -226,8 +265,11 @@ export function validateFields(
   fields: FormField[],
   values: string[]
 ): string[] {
-  const errors = fields.map(
-    (f, i) => formatError(f, (values[i] ?? '').trim()) ?? ''
+  // Locked fields can't be edited, so don't show the patient errors they can't fix.
+  const errors = fields.map((f, i) =>
+    LOCKED_CODES.has(f.code)
+      ? ''
+      : formatError(f, (values[i] ?? '').trim()) ?? ''
   );
   const at = (code: string) => fields.findIndex((f) => f.code === code);
   const has = (code: string) => {
@@ -236,7 +278,8 @@ export function validateFields(
   };
   const require = (code: string, message: string) => {
     const i = at(code);
-    if (i >= 0 && !errors[i] && !has(code)) errors[i] = message;
+    if (i >= 0 && !LOCKED_CODES.has(code) && !errors[i] && !has(code))
+      errors[i] = message;
   };
 
   if (section === 'Demographics') {
@@ -245,6 +288,7 @@ export function validateFields(
     const legal = at('FullLegalName');
     if (
       legal >= 0 &&
+      !LOCKED_CODES.has('FullLegalName') &&
       !errors[legal] &&
       (values[legal] ?? '').trim().split(/\s+/).length < 2
     )
@@ -274,7 +318,9 @@ export function validateFields(
       'GroupNumber',
       'PolicyHolderName',
       'PolicyHolderRelation',
-      'PolicyHolderDateOfBirth'
+      'PolicyHolderDateOfBirth',
+      'EffectiveFrom',
+      'EffectiveTo'
     ];
     if (policy.some(has)) require('Payer', 'Choose your insurance provider.');
     if (has('Payer')) require('MemberId', 'Required.');
@@ -283,6 +329,19 @@ export function validateFields(
       if (i >= 0 && !errors[i] && (values[i] ?? '').trim().length > 50)
         errors[i] = 'Must be 50 characters or fewer.';
     }
+    // Coverage can't end before it starts (both MM/DD/YYYY once they've passed their own checks).
+    const from = at('EffectiveFrom');
+    const to = at('EffectiveTo');
+    if (
+      from >= 0 &&
+      to >= 0 &&
+      has('EffectiveFrom') &&
+      has('EffectiveTo') &&
+      !errors[from] &&
+      !errors[to] &&
+      toIsoDate(values[to]) < toIsoDate(values[from])
+    )
+      errors[to] = 'Must be on or after the effective from date.';
   }
 
   return errors;

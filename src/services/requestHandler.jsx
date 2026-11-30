@@ -538,6 +538,24 @@ const GetProviderLocationScheduleInfo = (data, flag) =>
     ApiVersion2Req: flag
   });
 
+const GetPortalSlotResources = (data, flag) =>
+  post(SERVICE_URLSV2.GetPortalSlotResources, data, {
+    feature: featureConstants.static,
+    ApiVersion2Req: flag
+  });
+
+const BookPortalAppointment = (data, flag) =>
+  post(SERVICE_URLSV2.BookPortalAppointment, data, {
+    feature: featureConstants.static,
+    ApiVersion2Req: flag
+  });
+
+const FindPortalSlots = (data, flag) =>
+  post(SERVICE_URLSV2.FindPortalSlots, data, {
+    feature: featureConstants.static,
+    ApiVersion2Req: flag
+  });
+
 const CreatePatientAppointment = (data, flag) =>
   post(SERVICE_URLSV2.CreatePatientAppointment, data, {
     feature: featureConstants.static,
@@ -662,6 +680,9 @@ const apiServicesV2 = {
   GetProviderTaxonomiesByPracticeId,
   GetPracticeLocationForPatient,
   GetProviderLocationScheduleInfo,
+  GetPortalSlotResources,
+  FindPortalSlots,
+  BookPortalAppointment,
   CreatePatientAppointment,
   UpdatePatientAppointment,
   FilterAppointments,

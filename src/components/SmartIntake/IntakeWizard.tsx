@@ -160,6 +160,10 @@ export function IntakeWizard({ token }: { token: string }) {
         intakeApi.signConsent(token, consentFormId, signature),
       consentContent: usingIntakeSession(token)
         ? (consentFormId) => intakeApi.getConsentContent(token, consentFormId)
+        : undefined,
+      fileConsent: usingIntakeSession(token)
+        ? (patientId, title, file) =>
+            intakeApi.fileConsentDocument(token, patientId, title, file)
         : undefined
     }),
     [token]

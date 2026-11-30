@@ -16,12 +16,11 @@ import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import ExpandLessIcon from '@mui/icons-material/ExpandLess';
 import CalendarTodayIcon from '@mui/icons-material/CalendarToday';
 import { useDispatch, useSelector } from '@/store/index';
-import { GetProviderLocationScheduleInfo } from '@/slices/ScheduleSlice';
+import { GetPortalSlotResources, FindPortalSlots } from '@/slices/ScheduleSlice';
 import { AppointmentData } from '../types';
 import moment from 'moment';
 import { useCurrentPatient } from '@/contexts/CurrentPatientContext';
 import StepLayout from './StepLayout';
-import { getAuth0UserId } from '@/utils/functions';
 
 interface Step4Props {
   onNext: (data: AppointmentData) => void;
@@ -44,32 +43,29 @@ interface AvailableSlot {
   endMs: number;
 }
 
-// Backend owns all time-zone handling: slots are shown exactly as the API
-// sends them. strStartDate/strEndDate, startTime and dateText are used as-is
-// (no offset, no conversion to the browser's zone); the plain date/time
-// values are read as UTC only so they compare consistently.
-const readPlainDateTime = (value?: string, fallback?: string) => {
-  const plain = value ? moment.utc(value, moment.ISO_8601) : null;
-  if (plain && plain.isValid()) return plain;
-  // Older responses without str* fields: keep startDate's own date/time.
-  const zoned = fallback ? moment.parseZone(fallback) : null;
-  return zoned && zoned.isValid() ? moment.utc(zoned.format('YYYY-MM-DDTHH:mm:ss')) : null;
-};
-
+// Slots come from the backend's resource-aware search (FindPortalSlots): serviceDate is the
+// day and startTime/endTime are the local wall-clock times at the slot's location ("HH:mm:ss"),
+// shown exactly as sent (no time-zone conversion). They are read as UTC only so they compare
+// consistently with each other and with "now" read the same plain way below.
 const toAvailableSlot = (slot: any): AvailableSlot | null => {
-  const start = readPlainDateTime(slot?.strStartDate, slot?.startDate);
-  const end = readPlainDateTime(slot?.strEndDate, slot?.endDate);
-  if (!start || !end || !end.isAfter(start)) return null;
+  const day = typeof slot?.serviceDate === 'string' ? slot.serviceDate.slice(0, 10) : '';
+  if (!day || !slot?.startTime || !slot?.endTime) return null;
+  const start = moment.utc(`${day}T${slot.startTime}`, 'YYYY-MM-DDTHH:mm:ss');
+  const end = moment.utc(`${day}T${slot.endTime}`, 'YYYY-MM-DDTHH:mm:ss');
+  if (!start.isValid() || !end.isValid() || !end.isAfter(start)) return null;
   return {
-    dateStr: start.format('YYYY-MM-DD'),
-    dayName:
-      (typeof slot?.dateText === 'string' && slot.dateText.split(',')[0].trim()) ||
-      start.format('ddd'),
-    time: slot?.startTime || start.format('hh:mm A'),
+    dateStr: day,
+    dayName: start.format('ddd'),
+    time: start.format('hh:mm A'),
     startMs: start.valueOf(),
     endMs: end.valueOf()
   };
 };
+
+// "" = "Any" resource of that kind.
+type ResourceSelection = Record<number, number | ''>;
+// No resource is chosen by the patient (stable reference so effects don't re-run).
+const NO_RESOURCE_CHOICE: ResourceSelection = {};
 
 const getInitials = (name?: string) =>
   (name || '')
@@ -94,91 +90,116 @@ const Step4SelectProviderSchedule: React.FC<Step4Props> = ({
 
   const {
     selectedLocation,
-    providerScheduleInfo,
-    providerScheduleInfoLoading,
-    providerScheduleInfoError
+    portalResources,
+    portalResourcesLoading,
+    portalResourcesError,
+    portalSlots,
+    portalSlotsLoading,
+    portalSlotsError
   } = useSelector((state: any) => state.schedule);
+  // What the patient picked per resource kind ("" / missing = Any).
+  // The patient picks only the slot for the chosen provider: every other required resource is searched as "Any" and the engine
+  // takes a free one, so no resource choice is shown. (Backend still accepts picks if a choice is ever offered.)
+  const selection = NO_RESOURCE_CHOICE;
   const location = selectedLocation || currentData?.facility;
   const provider = currentData?.provider;
   const providerId = provider?.providerId;
+  // Step 3 lists resources, but slot finding is sent the PROVIDER of the chosen resource: the server picks that provider's resource that fits
+  // the appointment type, and the same provider books the visit.
 
   const { practiceId } = useCurrentPatient();
 
+  const appointmentTypeId = selectedAppointmentType?.id;
   const appointmentDurationMinutes = selectedAppointmentType?.slotDuration || 0;
 
-  // Slots are fetched one week at a time: Monday 12:00 AM through Sunday
-  // 11:59:59 PM of the week shown. Opening the step loads the current week;
-  // the < / > arrows (currentWeekStart) load the previous/next week.
+  // Call 1: bring the resources linked to this provider + appointment type + location
+  // (Tech, Procedure/Testing, Monitor, Room ...). The patient picks one per kind or leaves "Any".
   useEffect(() => {
-    if (providerId && location?.id) {
-      const weekStart = moment()
-        .add(currentWeekStart, 'weeks')
-        .startOf('isoWeek');
-      const weekEnd = weekStart.clone().endOf('isoWeek');
+    if (providerId && location?.id && appointmentTypeId && practiceId) {
       dispatch(
-        GetProviderLocationScheduleInfo({
-          appointmentDurationMinutes,
-          providerIds: [providerId],
-          locationId: Number(location.id),
+        GetPortalSlotResources({
           practiceId: Number(practiceId),
-          auth0UserId: getAuth0UserId(),
-          // Local wall-clock time with its UTC offset, e.g.
-          // 2026-10-12T00:00:00.000+05:00, so "Monday 12 AM" stays Monday.
-          fromDate: weekStart.format('YYYY-MM-DDTHH:mm:ss.SSSZ'),
-          toDate: weekEnd.format('YYYY-MM-DDTHH:mm:ss.SSSZ')
+          locationId: Number(location.id),
+          appointmentTypeId: Number(appointmentTypeId),
+          providerId: providerId ? Number(providerId) : undefined
         }) as any
       );
     }
+  }, [providerId, location?.id, appointmentTypeId, practiceId, dispatch]);
+
+  // The provider's own resource is fixed; every other group is the patient's choice.
+  const resourceGroups: any[] = useMemo(
+    () =>
+      (portalResources?.groups || []).filter(
+        (group: any) => !group.isProviderResource
+      ),
+    [portalResources]
+  );
+  const resourcesReady =
+    !!portalResources && !portalResourcesLoading && !portalResourcesError;
+  // The provider has no scheduling resource here, so nothing can be booked with them.
+  const providerHasNoResource =
+    resourcesReady && (portalResources?.groups || []).length === 0;
+
+  // Call 2: bring the slots for the selected resources. Fetched one week at a time:
+  // Monday through Sunday of the week shown. Opening the step loads the current week;
+  // the < / > arrows (currentWeekStart) load the previous/next week, and changing a
+  // resource searches again.
+  useEffect(() => {
+    if (
+      !resourcesReady ||
+      providerHasNoResource ||
+      !providerId ||
+      !location?.id ||
+      !appointmentTypeId ||
+      !practiceId
+    )
+      return;
+    const weekStart = moment().add(currentWeekStart, 'weeks').startOf('isoWeek');
+    const weekEnd = weekStart.clone().endOf('isoWeek');
+    dispatch(
+      FindPortalSlots({
+        practiceId: Number(practiceId),
+        locationId: Number(location.id),
+        appointmentTypeId: Number(appointmentTypeId),
+        providerId: providerId ? Number(providerId) : undefined,
+        picks: resourceGroups.map((group: any) => ({
+          resourceTypeId: group.resourceTypeId,
+          resourceId: selection[group.resourceTypeId] || null
+        })),
+        dateFrom: weekStart.format('YYYY-MM-DD'),
+        dateTo: weekEnd.format('YYYY-MM-DD'),
+        durationMin: appointmentDurationMinutes || undefined,
+        count: 100
+      }) as any
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    resourcesReady,
+    providerHasNoResource,
+    selection,
+    currentWeekStart,
     providerId,
     location?.id,
+    appointmentTypeId,
     practiceId,
     appointmentDurationMinutes,
-    currentWeekStart,
     dispatch
   ]);
 
-  // TODO: remove once the new schedule endpoint's data is verified on QA.
-  useEffect(() => {
-    console.log('[Step4] providerScheduleInfo response:', providerScheduleInfo);
-  }, [providerScheduleInfo]);
+  const slotsLoading = portalResourcesLoading || portalSlotsLoading;
+  const slotsError = portalResourcesError || portalSlotsError;
 
-  const isForThisProviderLocation = (item: any) =>
-    String(item?.providerId) === String(providerId) &&
-    (item?.locationId == null || String(item.locationId) === String(location?.id));
-
-  const scheduleItems = useMemo(
-    () =>
-      (providerScheduleInfo?.providerLocationSchedulerItems || []).filter(
-        isForThisProviderLocation
-      ),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [providerScheduleInfo, providerId, location?.id]
-  );
-
-  // Bug 432488 (Issue 3) / 432494 (Issue 1): a provider with no work schedule
-  // at this location can't be booked here, so say so instead of showing
-  // an empty "no times" state.
-  const hasNoSchedule =
-    !!providerScheduleInfo &&
-    !providerScheduleInfoLoading &&
-    scheduleItems.length === 0;
-
-  // Bug 432488 (Issue 2) / 432502: slots now come from the backend, which
-  // already applies the provider's own slot size, breaks, holidays and
-  // existing appointments (providerBusyTimes). A slot is only offered as a
-  // start time when the selected appointment type's *full duration* fits in
-  // consecutive free slots from there, so a 40-minute visit is never offered
-  // where it would run into another appointment, a break or closing time.
+  // The backend already applies the resources' blocks, breaks, holidays, existing appointments
+  // and daily limits, and only returns start times where the appointment's *full duration* fits
+  // with every selected resource free at once.
   const parsedSlots: AvailableSlot[] = useMemo(
     () =>
-      (providerScheduleInfo?.availableSlots || [])
-        .filter(isForThisProviderLocation)
+      (portalSlots?.slots || [])
         .map(toAvailableSlot)
         .filter((slot: AvailableSlot | null): slot is AvailableSlot => !!slot)
         .sort((a: AvailableSlot, b: AvailableSlot) => a.startMs - b.startMs),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [providerScheduleInfo, providerId, location?.id]
+    [portalSlots]
   );
 
   const slotsByDate = useMemo(() => {
@@ -215,11 +236,9 @@ const Step4SelectProviderSchedule: React.FC<Step4Props> = ({
   }, [parsedSlots, selectedAppointmentType]);
 
   // "More" opens the week view, whose arrows reach later weeks. Offer it
-  // whenever there are times left this week, or the provider works at this
-  // location at all — even if this week's days have all passed, next week
-  // can still have times.
-  const canShowMore =
-    Object.keys(slotsByDate).length > 0 || scheduleItems.length > 0;
+  // whenever the provider can be booked here at all — even if this week's
+  // days have all passed, next week can still have times.
+  const canShowMore = resourcesReady && !providerHasNoResource;
 
   // Bug 432588 (Issue 1): weeks follow a real Monday-Sunday boundary. Only
   // days that actually have bookable times are shown as columns — e.g. if
@@ -275,17 +294,19 @@ const Step4SelectProviderSchedule: React.FC<Step4Props> = ({
       alert('Please complete all fields');
       return;
     }
-    const scheduleItem = scheduleItems.find(
-      (item: any) => item.dayOfWeek === moment(selectedDate).day()
-    );
     onNext({
       ...currentData,
       facility: location,
       date: selectedDate,
       time: selectedTime,
+      resourcePicks: resourceGroups.map((group: any) => ({
+        resourceTypeId: group.resourceTypeId,
+        resourceId: selection[group.resourceTypeId] || null
+      })),
       slotDurationMinutes:
         selectedAppointmentType?.slotDuration ??
-        scheduleItem?.appointmentSlotSizeInMinutes
+        portalSlots?.durationMin ??
+        undefined
     });
   };
 
@@ -357,9 +378,9 @@ const Step4SelectProviderSchedule: React.FC<Step4Props> = ({
         </Box>
       )}
 
-      {providerScheduleInfoError && (
+      {slotsError && (
         <Alert severity="error" sx={{ mb: 2 }}>
-          {providerScheduleInfoError}
+          {slotsError}
         </Alert>
       )}
 
@@ -405,15 +426,15 @@ const Step4SelectProviderSchedule: React.FC<Step4Props> = ({
         </Box>
       )}
 
-      {providerScheduleInfoLoading ? (
+      {slotsLoading ? (
         <Box sx={{ display: 'flex', justifyContent: 'center', py: 3 }}>
           <CircularProgress size={40} />
         </Box>
-      ) : hasNoSchedule ? (
+      ) : providerHasNoResource ? (
         <Alert severity="info">
-          {provider?.providerFullName || 'This provider'} has no schedule at
-          this location, so appointments can&apos;t be booked online. Please go
-          back and choose another provider.
+          {provider?.providerFullName || 'This provider'} can&apos;t be booked
+          online for this appointment at this location. Please go back and
+          choose another provider.
         </Alert>
       ) : !showFullSchedule ? (
         /* Compact view: today's next available times */

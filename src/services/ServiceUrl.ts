@@ -65,6 +65,12 @@ export const SERVICE_URLSV2 = {
   // Returns the schedule plus backend-computed availableSlots/providerBusyTimes.
   GetProviderLocationScheduleInfo:
     'patientportal/getproviderlocationscheduleinfoportal',
+  // Resource-aware slot search, two calls (portal-only backend procedures):
+  //   1) the resources linked to provider + appointment type + location (Physician, Tech, Procedure, Monitor, Room ...)
+  //   2) the open slots for the resources the patient selected
+  GetPortalSlotResources: 'patientportal/GetPortalSlotResources',
+  FindPortalSlots: 'patientportal/FindPortalSlots',
+  BookPortalAppointment: 'patientportal/BookPortalAppointment',
   CreatePatientAppointment: 'patientportal/CreatePatientAppointment',
   UpdatePatientAppointment: 'patientportal/UpdatePatientAppointment',
   FilterAppointments: 'patientportal/filterappointment',

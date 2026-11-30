@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Alert, Box, Chip, CircularProgress, Stack } from '@mui/material';
-import ConsentFormViewer from '@/components/ConsentForms/components/ConsentFormViewer';
+import ConsentFormViewer, { buildSignedConsentPdf } from '@/components/ConsentForms/components/ConsentFormViewer';
+import { IntakeApiError } from './api';
 import type { ConsentForm } from '@/types/ConsentForm';
 import { useDispatch } from '@/store/index';
 import { GetConsentFormContent } from '@/slices/patientprofileslice';
@@ -36,6 +37,7 @@ export function ConsentStep({
   documentTitle,
   sign,
   loadContent,
+  fileDocument,
   onSignedChange
 }: {
   consent: IntakeConsent;
@@ -47,12 +49,16 @@ export function ConsentStep({
   sign: (signature: string) => Promise<void>;
   /** Intake session: loads the text through the link (the portal's own consent API needs a portal sign-in). */
   loadContent?: () => Promise<Row[]>;
+  /** Intake session: files the signed PDF to the patient's documents through the link. */
+  fileDocument?: (file: File) => Promise<void>;
   onSignedChange: (signed: boolean) => void;
 }) {
   const dispatch = useDispatch();
   const [form, setForm] = useState<ConsentForm | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  // The form's blank text, so "Sign again" can show it to be filled in and signed anew.
+  const template = useRef('');
 
   useEffect(() => {
     let cancelled = false;
@@ -67,6 +73,7 @@ export function ConsentStep({
         // `content` is the patient's last signed copy (signature baked in) from any visit; a form
         // not yet signed for THIS visit gets the blank template instead.
         const content = toHtml(consent.signed ? detail?.content : detail?.templateContent ?? detail?.content);
+        template.current = toHtml(detail?.templateContent ?? detail?.content);
         if (!content) {
           setError("This form's text isn't available. Please contact your practice before signing.");
           return;
@@ -126,12 +133,38 @@ export function ConsentStep({
           onSelectForm={() => undefined}
           intakeSession={!!loadContent}
           triggerRefresh={() => undefined}
+          // Sign again: the form goes back to its blank text to be signed anew. The signature already
+          // saved for this visit still counts (Next stays open) until a new one replaces it.
+          onResign={
+            template.current
+              ? () => {
+                  setSaveError(null);
+                  setForm((f) => (f ? { ...f, Status: 'Pending', Signature: undefined, Content: template.current } : f));
+                }
+              : undefined
+          }
           onFormSigned={(_formId, signature, renderedHTML) => {
             setForm((f) => (f ? { ...f, Status: 'Signed', Signature: signature, SignedDate: new Date().toISOString(), Content: renderedHTML } : f));
             setSaveError(null);
             // Saved by the portal's consent signing; now record it for this visit before Next allows on.
             sign(signature).then(
-              () => onSignedChange(true),
+              () => {
+                onSignedChange(true);
+                // Intake session: the viewer skipped the portal's upload (it needs a portal sign-in), so the
+                // signed PDF is filed through the link. The signature is already saved for the visit, so a
+                // failure here doesn't un-sign the form - it only tells the patient the copy wasn't filed.
+                if (!fileDocument || !form) return;
+                buildSignedConsentPdf(form, signature, renderedHTML, form.SignedByName ?? prefill.name)
+                  .then(fileDocument)
+                  .catch((err: unknown) => {
+                    console.error('Signed consent PDF was not filed:', err);
+                    setSaveError(
+                      err instanceof IntakeApiError
+                        ? err.message
+                        : "Your signature was saved, but the signed copy couldn't be filed. Please let your practice know."
+                    );
+                  });
+              },
               (err: unknown) => {
                 setSaveError(err instanceof Error ? err.message : "Your signature couldn't be saved for this visit. Please try again.");
                 setForm((f) => (f ? { ...f, Status: 'Pending', Signature: undefined } : f));

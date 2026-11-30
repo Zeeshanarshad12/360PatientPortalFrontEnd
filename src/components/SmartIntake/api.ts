@@ -268,6 +268,44 @@ export const intakeApi = {
       throw toError(err, "We couldn't load this form. Please try again in a few minutes.");
     }
   },
+  /** Intake session only: files the signed PDF of a consent just signed for this link's visit to the patient's
+   * documents, with the portal's own two calls (PatientPortal/UploadDocuments, then AddPatientsDocument) made as
+   * the intake session. The link token goes in the X-Intake-Token header: the server takes the practice and
+   * document type from the link and only accepts this link's patient and a consent signed for this visit.
+   * A portal sign-in files it through the consent viewer's own upload, so this does nothing then. */
+  async fileConsentDocument(token: string, patientId: string, title: string, file: File): Promise<void> {
+    const session = intakeSessionFor(token);
+    if (!session) return;
+    const asLink = (auth: { Authorization: string }) => ({ ...auth, 'X-Intake-Token': token });
+    try {
+      const body = new FormData();
+      body.append('files', file);
+      // FormData: axios drops the client's JSON Content-Type so the browser sets the multipart boundary.
+      const uploaded = unwrap(await viaSession((auth) => sessionClient.post(SERVICE_URLSV2.UploadPatientDocuments, body, { headers: asLink(auth) }), session));
+      const documentUri = Array.isArray(uploaded) && uploaded[0] ? str(uploaded[0] as Row, 'DocumentName') : undefined;
+      if (!documentUri) throw undefined;
+      await viaSession((auth) => sessionClient.post(SERVICE_URLSV2.AddDocument, {
+        patientId: Number(patientId),
+        displayName: title,
+        documentName: title,
+        fileName: file.name,
+        extension: 'pdf',
+        documentUri,
+        sizeInBytes: file.size,
+        signed: true,
+        showOnPortal: true,
+        isActive: true,
+        date: new Date().toISOString(),
+        shareWithPatient: true,
+        isIncomingReferral: false,
+        comments: '',
+        assignedUsers: []
+      }, { headers: asLink(auth) }), session);
+    } catch (err) {
+      throw toError(err, "Your signature was saved, but the signed copy couldn't be filed. Please let your practice know.");
+    }
+  },
+
   /** Marks a consent the patient just signed as signed for this link's appointment. */
   async signConsent(token: string, consentFormId: string, signature: string): Promise<void> {
     try {

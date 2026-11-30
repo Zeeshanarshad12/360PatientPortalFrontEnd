@@ -97,6 +97,8 @@ export type WizardStep =
       sign: (signature: string) => Promise<void>;
       /** Intake session only: loads the form's text through the link instead of the portal's consent API. */
       loadContent?: () => Promise<Record<string, unknown>[]>;
+      /** Intake session only: files the signed PDF to the patient's documents through the link. */
+      fileDocument?: (file: File) => Promise<void>;
     };
 
 /** The steps that save answers through SubmitSection (every kind but consent). */

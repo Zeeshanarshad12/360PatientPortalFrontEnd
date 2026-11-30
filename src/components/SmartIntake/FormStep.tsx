@@ -6,6 +6,8 @@ import {
   CardContent,
   CircularProgress,
   MenuItem,
+  Popper,
+  type PopperProps,
   TextField,
   Typography
 } from '@mui/material';
@@ -15,6 +17,9 @@ import {
   fieldKind,
   formatValue,
   formatZip,
+  isCalendarDate,
+  LOCKED_CODES,
+  toIsoDate,
   type FieldKind
 } from './fieldRules';
 import { SearchDropdown } from './SearchDropdown';
@@ -74,6 +79,23 @@ function PayerField({
       )}
     </Box>
   );
+}
+
+/** Select fields shown as a searchable dropdown; other selects stay plain. */
+const SEARCHABLE_CODES = new Set([
+  'EmergencyContactRelation',
+  'PreferredLanguage'
+]);
+
+/** Searchable: the fields above, plus Race and Ethnicity (long lists) - matched on code or label,
+ * so whatever the practice's form calls them, as in Summit Connect's intake. */
+const isSearchableSelect = (field: FormField) =>
+  SEARCHABLE_CODES.has(field.code) ||
+  /race|ethnic/i.test(`${field.code} ${field.label}`);
+
+/** Dropdown list that opens above its field (Preferred Language). */
+function TopPopper(props: PopperProps) {
+  return <Popper {...props} placement="top-start" />;
 }
 
 /** Placeholder / keyboard / max length per masked kind (the EHR's mask formats). Other fields
@@ -402,10 +424,39 @@ export function FormStep({
             const kind = fieldKind(field);
             const error = errorFor(i);
             const input = INPUT[kind];
+            const locked = LOCKED_CODES.has(field.code);
             return (
               <Box key={field.key}>
                 <FieldLabel field={field} />
-                {kind === 'select' && field.options.length ? (
+                {kind === 'select' &&
+                field.options.length &&
+                isSearchableSelect(field) ? (
+                  // Searchable, with a fixed-height scrolling list.
+                  <Autocomplete
+                    id={field.key}
+                    size="small"
+                    options={field.options}
+                    value={value || null}
+                    onChange={(_, v) => {
+                      set(i, v ?? '');
+                      touch(i);
+                    }}
+                    ListboxProps={{ style: { maxHeight: 240 } }}
+                    {...(field.code === 'PreferredLanguage' && {
+                      PopperComponent: TopPopper
+                    })}
+                    noOptionsText="No matches"
+                    renderInput={(params) => (
+                      <TextField
+                        {...params}
+                        placeholder="Type to search…"
+                        error={!!error}
+                        helperText={error}
+                        onBlur={() => touch(i)}
+                      />
+                    )}
+                  />
+                ) : kind === 'select' && field.options.length ? (
                   <TextField
                     select
                     id={field.key}
@@ -446,12 +497,31 @@ export function FormStep({
                       </Typography>
                     )}
                   </Box>
+                ) : kind === 'date' && isCalendarDate(field) ? (
+                  // A policy's Effective From / To: picked from a calendar, as in the EHR's Add
+                  // Insurance dialog. The answer stays MM/DD/YYYY; the input works in yyyy-mm-dd.
+                  <TextField
+                    id={field.key}
+                    fullWidth
+                    size="small"
+                    type="date"
+                    value={toIsoDate(value)}
+                    onChange={(e) => {
+                      set(i, e.target.value ? formatValue('date', e.target.value) : '');
+                      touch(i);
+                    }}
+                    onBlur={() => touch(i)}
+                    error={!!error}
+                    helperText={error}
+                    inputProps={{ min: '1900-01-01', max: '9999-12-31' }}
+                  />
                 ) : (
                   <TextField
                     id={field.key}
                     fullWidth
                     size="small"
                     value={value}
+                    disabled={locked}
                     onChange={(e) => set(i, formatValue(kind, e.target.value))}
                     onBlur={() => {
                       if (value !== value.trim()) set(i, value.trim());

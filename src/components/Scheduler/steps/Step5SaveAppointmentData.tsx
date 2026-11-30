@@ -12,7 +12,7 @@ import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
 import NotificationsIcon from '@mui/icons-material/Notifications';
 import { useDispatch, useSelector } from '@/store/index';
 import {
-  CreatePatientAppointment,
+  BookPortalAppointment,
   UpdatePatientAppointment
 } from '@/slices/ScheduleSlice';
 import { useCurrentPatient } from '@/contexts/CurrentPatientContext';
@@ -123,7 +123,25 @@ const Step5SaveAppointmentData: React.FC<Step5Props> = ({
     if (isReschedule) {
       dispatch(UpdatePatientAppointment(payload) as any);
     } else {
-      dispatch(CreatePatientAppointment(payload) as any);
+      // New bookings go through the resource-aware booking: the server re-checks the chosen time and books
+      // it on the resources the search assigned to it (the provider's own, plus the picked or "Any" others).
+      const startLocal = moment(
+        `${currentData?.date} ${currentData?.time}`,
+        'YYYY-MM-DD hh:mm A'
+      ).format('YYYY-MM-DDTHH:mm:ss');
+      dispatch(
+        BookPortalAppointment({
+          practiceId: Number(practiceId),
+          patientId: Number(patientId),
+          locationId: Number(currentData?.facility?.id),
+          appointmentTypeId: Number(currentData?.appointmentType?.id),
+          providerId: currentData?.provider?.providerId ? Number(currentData.provider.providerId) : undefined,
+          picks: currentData?.resourcePicks || [],
+          startLocal,
+          durationMin: currentData?.slotDurationMinutes || undefined,
+          reasonString: currentData?.reasonForVisit?.appReason || ''
+        }) as any
+      );
     }
   };
 
