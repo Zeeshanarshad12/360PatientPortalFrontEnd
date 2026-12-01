@@ -112,6 +112,8 @@ function mapForm(row: Row): IntakeForm {
     patientId: str(row, 'PatientId') ?? '',
     patient: {
       firstName: str(patient, 'FirstName') ?? '',
+      // The patient record keeps the middle name in MiddleInitial; read either name the payload uses.
+      middleName: str(patient, 'MiddleName') ?? str(patient, 'MiddleInitial'),
       lastName: str(patient, 'LastName') ?? '',
       preferredName: str(patient, 'PreferredName'),
       dateOfBirth: str(patient, 'DateOfBirth') ?? '',

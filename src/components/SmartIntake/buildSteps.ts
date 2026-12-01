@@ -5,11 +5,25 @@ import { fieldKind, formatValue, HIDDEN_INSURANCE_CODES } from './fieldRules';
 /** Token-bound calls the steps make. `signConsent` records a consent signed for the link's visit. */
 export type IntakeSearches = { drugs: IntakeSearch; payers: IntakeSearch; signConsent: (consentFormId: string, signature: string) => Promise<void>; /** Set for an intake session: reads a required consent form's text through the link. */ consentContent?: (consentFormId: string) => Promise<Record<string, unknown>[]>; /** Set for an intake session: files the signed PDF to the patient's documents through the link. */ fileConsent?: (patientId: string, title: string, file: File) => Promise<void> };
 
+/** The legal name as the patient record has it: first, middle and last (blank parts left out). */
+function legalName(patient: IntakeForm['patient']): string {
+  return [patient.firstName, patient.middleName, patient.lastName]
+    .map((n) => n?.trim())
+    .filter(Boolean)
+    .join(' ');
+}
+
+/** Of two names, the one with more parts (e.g. "First Middle Last" over "First Last"); the chart's on a tie. */
+function fullerName(chart: string | undefined, record: string | undefined): string {
+  const parts = (name?: string) => (name?.trim() ? name.trim().split(/\s+/).length : 0);
+  return parts(record) > parts(chart) ? record!.trim() : chart?.trim() || record?.trim() || '';
+}
+
 /** Demographics fields the chart can pre-fill, keyed by field code (labels are the practice's). */
 function demographicsDefaults(form: IntakeForm): Record<string, string> {
   const dob = form.patient.dateOfBirth ? new Date(form.patient.dateOfBirth) : null;
   return {
-    FullLegalName: `${form.patient.firstName} ${form.patient.lastName}`.trim(),
+    FullLegalName: legalName(form.patient),
     DateOfBirth: dob && !Number.isNaN(dob.getTime()) ? format(dob, 'MM/dd/yyyy') : '',
     PreferredName: form.patient.preferredName ?? '',
     Phone: form.patient.phone ?? ''
@@ -61,7 +75,13 @@ function buildStep(section: IntakeSection, form: IntakeForm, searches: IntakeSea
         label,
         // Policy holder name / date of birth aren't asked any more (Effective From / To replace them).
         fields: section.fields.filter((f) => !(code === 'Insurance' && HIDDEN_INSURANCE_CODES.has(f.code))).map((f) => {
-          const value = onChart.get(f.label.trim().toLowerCase()) || defaults[f.code] || '';
+          const answered = onChart.get(f.label.trim().toLowerCase());
+          const fromRecord = defaults[f.code];
+          // Full legal name (locked): first, middle and last - whichever source has the fuller name.
+          const value =
+            f.code === 'FullLegalName'
+              ? fullerName(answered, fromRecord)
+              : answered || fromRecord || '';
           return { key: `${code}-${f.code}`, code: f.code, label: f.label, type: f.type, options: f.options, value: formatValue(fieldKind(f), value) };
         }),
         searchPayers: searches.payers

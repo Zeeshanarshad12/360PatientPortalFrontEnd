@@ -46,7 +46,7 @@ export type IntakeConsent = { consentFormId: string; name: string; version?: num
 export type IntakeForm = {
   /** The link's patient — the signed-in user, or one they have access to. */
   patientId: string;
-  patient: { firstName: string; lastName: string; preferredName?: string; dateOfBirth: string; phone?: string };
+  patient: { firstName: string; middleName?: string; lastName: string; preferredName?: string; dateOfBirth: string; phone?: string };
   appointment: { visitType?: string; start?: string; providerName?: string };
   expiresAt: string;
   sections: IntakeSection[];
