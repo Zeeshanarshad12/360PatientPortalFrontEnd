@@ -31,7 +31,146 @@ interface Props {
   onSelectForm: (form: ConsentForm & { Signature?: string }) => void;
   triggerRefresh: () => void;
   noForms?: boolean;
+  /** Patient details to pre-fill the form's blanks with (the intake wizard passes the visit's
+   * patient). Without it the signed-in patient's name is used and the date of birth stays blank. */
+  prefill?: ConsentPrefill;
+  /** A patient signing through a one-time-code intake session: there is no portal sign-in, so the portal's
+   * own save and document upload are skipped - the intake wizard records the signature for the visit
+   * (PatientPortal/SignConsent). */
+  intakeSession?: boolean;
+  /** Intake wizard: a signed form shows "Sign again", which calls this to put the form back to
+   * be signed anew (the new signature replaces the old one). Not offered without it. */
+  onResign?: () => void;
 }
+
+export type ConsentPrefill = { name?: string; dateOfBirth?: string };
+
+const escapeAttr = (value: string) =>
+  value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+const formatLongDate = (value: string | Date) => {
+  // A bare yyyy-MM-dd parses as UTC midnight - the day before in US time zones - so read it as local.
+  const d =
+    value instanceof Date
+      ? value
+      : new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00` : value);
+  return Number.isNaN(d.getTime())
+    ? ''
+    : d.toLocaleDateString('en-US', { month: 'short', day: '2-digit', year: 'numeric' });
+};
+
+/**
+ * What to pre-fill a blank (the editor's "InputTextField") with, from the label just before it:
+ * patient name, date of birth, or today's date. A parent/guardian/representative name is the
+ * patient's own only when the signed-in user is the patient (UserAccessType "Self"); a witness
+ * or anything unrecognised is left for the patient to type. Pre-filled values stay editable.
+ */
+const prefillFor = (label: string, prefill: ConsentPrefill, isSelf: boolean): string => {
+  const l = label.toLowerCase();
+  if (/birth|\bdob\b/.test(l)) return prefill.dateOfBirth ? formatLongDate(prefill.dateOfBirth) : '';
+  if (/\bdate\b/.test(l)) return formatLongDate(new Date());
+  if (/witness|relationship/.test(l)) return '';
+  // Someone else's name, not the patient's - "Provider/Doctor Name:" on a release-of-information form is
+  // for the patient to fill in. It used to match the generic "name" rule below and got the patient's own name.
+  if (/provider|doctor|physician|practitioner|clinic|hospital|facility|pharmacy|employer|spouse|emergency|contact/.test(l)) return '';
+  if (/parent|guardian|representative|responsible|legal/.test(l)) return isSelf ? prefill.name ?? '' : '';
+  if (/name/.test(l)) return prefill.name ?? '';
+  return '';
+};
+
+/** The text just before a blank: its label ("Patient Name:", "Date of Birth:"…), tags stripped. */
+const labelBefore = (html: string, offset: number): string => {
+  const text = html
+    .slice(Math.max(0, offset - 300), offset)
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/g, ' ');
+  // Only the label belongs to this blank - not an earlier blank's label or a previous sentence.
+  // A sentence ends at ". " (not every dot), so "D.O.B." stays whole.
+  const parts = text.split(/InputTextField|_{3,}|[;\n]|\.\s/);
+  return (parts[parts.length - 1] ?? '').trim().slice(-60);
+};
+
+/**
+ * The EMR consent editor's merge tags ("Patient Name: PatientFullName", "Date: CurrentDate") -> the
+ * patient's values. Only the editor's CamelCase tag names as whole words, never ordinary words
+ * such as "Date". A tag with no value (no DOB on the chart) stays as it is. Same tags as
+ * Summit Connect's intake (lib/rules/tablet-intake.ts).
+ */
+const MERGE_TAG =
+  /\b(PatientFullName|PatientName|PatientFirstName|PatientLastName|PatientDOB|PatientDob|PatientDateOfBirth|CurrentDate|TodayDate|TodaysDate)\b/g;
+
+const fillMergeTags = (
+  html: string,
+  prefill: ConsentPrefill & { firstName?: string; lastName?: string }
+): string => {
+  const dob = prefill.dateOfBirth ? formatLongDate(prefill.dateOfBirth) : '';
+  const today = formatLongDate(new Date());
+  const values: Record<string, string> = {
+    PatientFullName: prefill.name ?? '',
+    PatientName: prefill.name ?? '',
+    PatientFirstName: prefill.firstName ?? '',
+    PatientLastName: prefill.lastName ?? '',
+    PatientDOB: dob,
+    PatientDob: dob,
+    PatientDateOfBirth: dob,
+    CurrentDate: today,
+    TodayDate: today,
+    TodaysDate: today
+  };
+  // Text between tags only - never inside an attribute.
+  return html.replace(/(^|>)([^<]*)/g, (_m, open: string, text: string) =>
+    open + text.replace(MERGE_TAG, (tag) => escapeAttr(values[tag] || '') || tag)
+  );
+};
+
+/** Someone else's name or signature, not the patient's - left blank for them. */
+const SOMEONE_ELSE =
+  /witness|provider|doctor|physician|practitioner|clinician|clinic|hospital|facility|pharmacy|employer|spouse|emergency|contact|staff|interpreter|translator/;
+const DATE_LABEL = /birth|\bdob\b|d\.o\.b|\bdate\b/;
+
+/** "Signature of Patient, Parent, or Legal Guardian:", "Patient Signature:" - not "Date Signed:" or a witness's. */
+const isPatientSignatureLabel = (label: string): boolean => {
+  const l = label.toLowerCase();
+  return /signature|\bsign here\b/.test(l) && !DATE_LABEL.test(l) && !SOMEONE_ELSE.test(l);
+};
+
+/** The one signature line the signature is put on (the viewer replaces a run of 10+ underscores with it). */
+const SIGNATURE_LINE = '__________';
+
+/**
+ * Works out every fill-in blank of a not-yet-signed form, as Summit Connect's intake does
+ * (lib/rules/tablet-intake.ts planConsentBlanks): a run of underlined spaces or of 3+ underscores
+ * is a blank like the editor's "InputTextField". Exactly one becomes the signature line - the
+ * blank labelled as the patient's signature, else the first long underscore line no one else's
+ * label claims - and every other blank is a text box. So a witness's line no longer gets the
+ * patient's signature, and short "______" lines can be typed in.
+ */
+const planConsentBlanks = (html: string): string => {
+  const marked = html.replace(
+    /<u>((?:\s|&nbsp;|&#160;){3,})<\/u>/g,
+    'InputTextField'
+  );
+  const BLANK = /InputTextField|_{3,}/g;
+  const kinds = Array.from(marked.matchAll(BLANK)).map((m) => {
+    const label = labelBefore(marked, m.index ?? 0).toLowerCase();
+    if (isPatientSignatureLabel(label)) return 'signature';
+    if (
+      m[0].length >= 10 &&
+      m[0][0] === '_' &&
+      !SOMEONE_ELSE.test(label) &&
+      !DATE_LABEL.test(label) &&
+      !/name|relationship/.test(label)
+    )
+      return 'line';
+    return 'blank';
+  });
+  let signatureAt = kinds.indexOf('signature');
+  if (signatureAt < 0) signatureAt = kinds.indexOf('line');
+  let i = 0;
+  return marked.replace(BLANK, () =>
+    i++ === signatureAt ? SIGNATURE_LINE : 'InputTextField'
+  );
+};
 
 // ── Animation ─────────────────────────────────────────────────────────────
 const bounce = keyframes`
@@ -443,15 +582,29 @@ export const generateFormattedPDF = async (
 
   // ── Render paragraphs ─────────────────────────────────────────────────
   for (const p of paragraphs) {
-    // Non-signature image (e.g. letterhead logo)
+    // An image in the form (the patient's signature, a letterhead logo): fitted inside a 60 x 20 mm box keeping its own
+    // proportions — a fixed 60 x 18 box stretched signatures out of shape — and never drawn larger than its own size
+    // (96 dpi), so a small signature isn't blown up into thick, blocky strokes. It starts a little below the text above it.
     if (p.isImage && p.imageDataUrl) {
-      if (y + 22 > contentBottom) {
+      const MAX_W = 60;
+      const MAX_H = 20;
+      const GAP = 2;
+      const img = await loadImageAsPngDataUrl(p.imageDataUrl);
+      let drawW = MAX_W;
+      let drawH = 18;
+      if (img && img.width > 0 && img.height > 0) {
+        const pxToMm = 25.4 / 96;
+        const ratio = img.width / img.height;
+        drawW = Math.min(MAX_W, MAX_H * ratio, img.width * pxToMm);
+        drawH = drawW / ratio;
+      }
+      if (y + GAP + drawH + 4 > contentBottom) {
         pdf.addPage();
         y = contentTop + 4;
       }
       try {
-        pdf.addImage(p.imageDataUrl, 'PNG', margin, y, 60, 18);
-        y += 22;
+        pdf.addImage(img?.dataUrl ?? p.imageDataUrl, 'PNG', margin, y + GAP, drawW, drawH);
+        y += GAP + drawH + 4;
       } catch {
         y += 4;
       }
@@ -703,6 +856,53 @@ export const generateFormattedPDF = async (
   return pdf.output('blob');
 };
 
+/**
+ * The signed form as the PDF that is filed to the patient's documents: the form as the patient filled it in
+ * (`renderedHTML`, what onFormSigned hands back) with the signature and "Signed By" put on its signature line -
+ * the same output as Download PDF. Used by the viewer's own upload and by the intake wizard, which files it
+ * through the intake link when there is no portal sign-in.
+ */
+export const buildSignedConsentPdf = async (
+  form: ConsentForm,
+  signature: string,
+  renderedHTML: string,
+  signedByName?: string | null
+): Promise<File> => {
+  const signatureImg = `<img src="${signature}" alt="Signature"
+      style="max-width:min(250px, 100%); width:auto; height:auto; display:block; margin:4px 0;" />${
+        signedByName
+          ? `<br/><span style="font-size:13px;font-weight:bold">Signed By: ${signedByName}</span>`
+          : ''
+      }`;
+  let htmlForPDF = renderedHTML;
+  htmlForPDF = htmlForPDF.replace(
+    /(\s|<br\s*\/?>|<p[^>]*>)\s*_{10,}\s*(<\/p>|<br\s*\/?>|$)/gi,
+    (_match, before, after) => `${before}${signatureImg}${after}`
+  );
+  htmlForPDF = htmlForPDF.replace(
+    /((?:<\/strong>|<\/b>|<\/em>|<\/i>|\s))\s*_{10,}\s*(?=<\/p>|<br|$)/gi,
+    (_match, before) => `${before}${signatureImg}`
+  );
+  htmlForPDF = htmlForPDF.replace(/_{10,}/g, signatureImg);
+  const pdfBlob = await generateFormattedPDF(
+    {
+      ...form,
+      Signature: signature,
+      Status: 'Signed',
+      SignedDate: new Date().toISOString(),
+      SignedByName: signedByName ?? undefined
+    },
+    htmlForPDF,
+    signature
+  );
+  // The title can hold a date ("... - visit 11/25/2026"): keep the file name free of path characters.
+  return new File(
+    [pdfBlob],
+    `${form.Title.replace(/[\\/:*?"<>|]/g, '-').replace(/\s+/g, '_')}.pdf`,
+    { type: 'application/pdf' }
+  );
+};
+
 // ─────────────────────────────────────────────────────────────────────────
 const ConsentFormViewer = ({
   form,
@@ -710,7 +910,10 @@ const ConsentFormViewer = ({
   pendingForms,
   onSelectForm,
   triggerRefresh,
-  noForms = false
+  noForms = false,
+  prefill,
+  intakeSession = false,
+  onResign
 }: Props) => {
   const dispatch = useDispatch();
   const contentRef = useRef<HTMLDivElement>(null);
@@ -732,10 +935,22 @@ const ConsentFormViewer = ({
   const { decrementPendingCount, setPendingCount } = useConsentFormContext();
   const { patientId, practiceId, firstName, lastName } = useCurrentPatient();
 
+  /** A not-yet-signed form's text as it's shown and saved: merge tags filled with the patient's
+   * details, and its blanks worked out (text boxes and the one signature line). */
+  const prepareTemplate = (content: string): string => {
+    const name = prefill?.name || [firstName, lastName].filter(Boolean).join(' ');
+    // The intake prefill is the visit's patient (maybe not the signed-in one): its name only.
+    const parts = prefill?.name ? {} : { firstName: firstName ?? '', lastName: lastName ?? '' };
+    return planConsentBlanks(
+      fillMergeTags(content, { name, dateOfBirth: prefill?.dateOfBirth, ...parts })
+    );
+  };
+
   // ── 1. Render content ─────────────────────────────────────────────────
   useEffect(() => {
     if (!form) return;
-    let updatedContent = form.Content;
+    let updatedContent =
+      form.Status === 'Pending' ? prepareTemplate(form.Content) : form.Content;
 
     const listStyleFix = `
 <style>
@@ -755,17 +970,28 @@ const ConsentFormViewer = ({
   .consent-form-content li > p { display: inline !important; margin: 0 !important; padding: 0 !important; }
 </style>`;
 
-    // InputTextField replacement
+    // InputTextField replacement - pre-filled from the patient's details where the label says
+    // what the blank is (name, date of birth, date); still editable before signing.
     if (form.Status === 'Pending') {
+      const known: ConsentPrefill = {
+        name: prefill?.name || [firstName, lastName].filter(Boolean).join(' '),
+        dateOfBirth: prefill?.dateOfBirth
+      };
+      const isSelf =
+        typeof window !== 'undefined' && localStorage.getItem('UserAccessType') === 'Self';
       updatedContent = updatedContent.replace(
         /InputTextField/g,
-        `<input type="text" data-field="dynamic" placeholder=""
+        (_match: string, offset: number, whole: string) => {
+          const value = prefillFor(labelBefore(whole, offset), known, isSelf);
+          const width = Math.max(120, value.length * 9 + 16);
+          return `<input type="text" data-field="dynamic" placeholder="" value="${escapeAttr(value)}"
         style="border:none; border-bottom:2px solid #000; outline:none;
           background:transparent; font-size:inherit; font-family:inherit;
-          min-width:120px; width:120px; max-width:100%; padding:2px 4px; display:inline-block;
+          min-width:120px; width:${width}px; max-width:100%; padding:2px 4px; display:inline-block;
           box-sizing:border-box; color:inherit; cursor:text;"
         oninput="this.style.width='120px'; this.style.width=Math.min(Math.max(120,this.scrollWidth), this.parentElement.clientWidth)+'px'"
-      />`
+      />`;
+        }
       );
     } else {
       updatedContent = updatedContent.replace(
@@ -805,7 +1031,7 @@ const ConsentFormViewer = ({
       'Signature:'
     );
     setRenderedContent(listStyleFix + updatedContent);
-  }, [form]);
+  }, [form, prefill?.name, prefill?.dateOfBirth, firstName, lastName]);
 
   // ── 2. Countdown ──────────────────────────────────────────────────────
   useEffect(() => {
@@ -915,8 +1141,9 @@ const ConsentFormViewer = ({
     if (!form || isSubmittingRef.current) return;
     isSubmittingRef.current = true;
 
-    // Capture dynamic input values BEFORE any await (DOM inputs still exist)
-    let finalContent = form.Content;
+    // Capture dynamic input values BEFORE any await (DOM inputs still exist). The saved text is
+    // the template as shown (merge tags filled, blanks worked out), so the inputs line up with it.
+    let finalContent = prepareTemplate(form.Content);
     let updatedRendered = renderedContent;
     if (contentRef.current) {
       const inputs = contentRef.current.querySelectorAll(
@@ -979,6 +1206,13 @@ const ConsentFormViewer = ({
       SignedDate: new Date().toISOString()
     };
 
+    if (intakeSession) {
+      setSignatureOpen(false);
+      onFormSigned(form.FormID, Signature, updatedRendered);
+      isSubmittingRef.current = false;
+      return;
+    }
+
     try {
       const response = await dispatch(saveConsentForm(updatedForm));
 
@@ -1002,43 +1236,18 @@ const ConsentFormViewer = ({
             firstName && lastName
               ? `${firstName} ${lastName}`
               : firstName ?? lastName ?? null;
-          const signedByName = form.SignedByName ?? patientFullName;
-          const signatureImg = `<img src="${Signature}" alt="Signature"
-      style="max-width:min(250px, 100%); width:auto; height:auto; display:block; margin:4px 0;" />${
-        signedByName
-          ? `<br/><span style="font-size:13px;font-weight:bold">Signed By: ${signedByName}</span>`
-          : ''
-      }`;
-          let htmlForPDF = updatedRendered;
-          htmlForPDF = htmlForPDF.replace(
-            /(\s|<br\s*\/?>|<p[^>]*>)\s*_{10,}\s*(<\/p>|<br\s*\/?>|$)/gi,
-            (match, before, after) => `${before}${signatureImg}${after}`
-          );
-          htmlForPDF = htmlForPDF.replace(
-            /((?:<\/strong>|<\/b>|<\/em>|<\/i>|\s))\s*_{10,}\s*(?=<\/p>|<br|$)/gi,
-            (match, before) => `${before}${signatureImg}`
-          );
-          htmlForPDF = htmlForPDF.replace(/_{10,}/g, signatureImg);
-          const pdfBlob = await generateFormattedPDF(
-            {
-              ...form,
-              Signature,
-              Status: 'Signed',
-              SignedDate: new Date().toISOString(),
-              SignedByName: signedByName
-            },
-            htmlForPDF,
-            Signature
-          );
-          documentFile = new File(
-            [pdfBlob],
-            `${form.Title.replace(/\s+/g, '_')}.pdf`,
-            { type: 'application/pdf' }
+          documentFile = await buildSignedConsentPdf(
+            form,
+            Signature,
+            updatedRendered,
+            form.SignedByName ?? patientFullName
           );
         } catch (err) {
           console.error('PDF generation for upload failed:', err);
         }
 
+        // unwrap(): a dispatched thunk resolves even when it was rejected, so without it a failed
+        // upload (or a PDF that couldn't be generated) passed silently and no document was filed.
         try {
           await dispatch(
             uploadAndSaveConsentFormDocument({
@@ -1047,8 +1256,9 @@ const ConsentFormViewer = ({
               title: form.Title,
               documentFile
             })
-          );
-        } catch {
+          ).unwrap();
+        } catch (err) {
+          console.error('Consent form document upload failed:', err);
           setSnackbarMessage('Form signed, but document upload failed.');
           setSnackbarSeverity('error');
           setSnackbarOpen(true);
@@ -1235,6 +1445,16 @@ const ConsentFormViewer = ({
               onClick={handleOpenSignature}
             >
               Sign
+            </Button>
+          )}
+          {form.Status === 'Signed' && onResign && (
+            <Button
+              variant="outlined"
+              color="primary"
+              sx={{ borderRadius: '5px' }}
+              onClick={onResign}
+            >
+              Sign again
             </Button>
           )}
         </Box>

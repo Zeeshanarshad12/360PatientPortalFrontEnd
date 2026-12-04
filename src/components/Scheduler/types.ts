@@ -19,6 +19,9 @@ export interface ReasonForVisit {
 
 export interface Provider {
   providerId: number;
+  // Step 3 lists resources linked to a provider: the chosen resource (two resources can share a provider).
+  resourceId?: number;
+  resourceTypeName?: string;
   firstName: string;
   middleName?: string;
   lastName: string;
@@ -29,7 +32,9 @@ export interface Provider {
   locationName?: string | null;
   practiceId?: number;
   practiceName?: string | null;
-  providerSpeciality: string;
+  providerSpecialty: string;
+  taxonomy?: string | null;
+  taxonomyDescription?: string | null;
   isDefault?: boolean;
   isSupervising?: boolean;
   isBillingProvider?: boolean;
@@ -60,6 +65,9 @@ export interface AppointmentData {
   date?: string;
   time?: string;
   slotDurationMinutes?: number;
+  // The resources the patient picked in Step 4 (a group with resourceId null = "Any"); booked on
+  // exactly the resources the search assigned to the chosen time.
+  resourcePicks?: Array<{ resourceTypeId: number; resourceId: number | null }>;
 }
 
 export interface SchedulerState {
