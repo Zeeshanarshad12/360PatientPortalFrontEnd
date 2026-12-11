@@ -86,7 +86,11 @@ export const SERVICE_URLSV2 = {
   SmartIntakeSearchDrugs: 'patientportal/SearchDrugs',
   SmartIntakeSearchPayers: 'patientportal/SearchPayers',
   SmartIntakeGetConsent: 'patientportal/GetIntakeConsent',
-  SmartIntakeSearchZip: 'patientportal/SearchZip'
+  SmartIntakeSearchZip: 'patientportal/SearchZip',
+  // The visit's consent-form tag values (dbo.ConsentFormTags) for Input<Tag> blanks, and filing a signed consent's PDF
+  // (document type, signing date and replacing an earlier copy decided by the server) - for a portal sign-in or an intake link.
+  SmartIntakeConsentTagValues: 'patientportal/GetIntakeConsentTagValues',
+  SmartIntakeFileConsent: 'patientportal/FileIntakeConsent'
 };
 
 // One-time-code (passwordless) sign-in. Anonymous, POST-body only, served from the newest API

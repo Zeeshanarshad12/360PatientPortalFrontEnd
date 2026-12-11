@@ -270,48 +270,52 @@ export const intakeApi = {
       throw toError(err, "We couldn't load this form. Please try again in a few minutes.");
     }
   },
-  /** Intake session only: files the signed PDF of a consent just signed for this link's visit to the patient's
-   * documents, with the portal's own two calls (PatientPortal/UploadDocuments, then AddPatientsDocument) made as
-   * the intake session. The link token goes in the X-Intake-Token header: the server takes the practice and
-   * document type from the link and only accepts this link's patient and a consent signed for this visit.
-   * A portal sign-in files it through the consent viewer's own upload, so this does nothing then. */
-  async fileConsentDocument(token: string, patientId: string, title: string, file: File): Promise<void> {
-    const session = intakeSessionFor(token);
-    if (!session) return;
-    const asLink = (auth: { Authorization: string }) => ({ ...auth, 'X-Intake-Token': token });
+  /** The practice's consent-form tag values for this link's visit (dbo.ConsentFormTags, each tag's query run for the visit's
+   * patient, location and practice), by tag name - what an Input<Tag> blank is filled with, as Summit Connect's Tablet View
+   * fills it. A tag with no value isn't in the result; a failed read gives none (the blanks stay empty to type in). */
+  async getConsentTagValues(token: string, tagNames: string[]): Promise<Record<string, string>> {
+    const names = [...new Set(tagNames)].slice(0, 50);
+    if (!names.length) return {};
     try {
-      const body = new FormData();
-      body.append('files', file);
+      const result = unwrap(await postIntake(token, SERVICE_URLSV2.SmartIntakeConsentTagValues, { Token: token, TagNames: names }, apiServicesV2.SmartIntakeConsentTagValues));
+      const values: Record<string, string> = {};
+      for (const [name, value] of Object.entries((result ?? {}) as Row)) if (typeof value === 'string') values[name] = value;
+      return values;
+    } catch (err) {
+      console.error("Consent form tag values couldn't be read:", err);
+      return {};
+    }
+  },
+
+  /** Files the signed PDF of a consent signed for this link's visit to the patient's documents - for a portal sign-in and an
+   * intake session alike (PatientPortal/FileIntakeConsent). The server files it under the form's own document type (else the
+   * practice's Consent type), dated `signedAt`, and removes the patient's earlier copy of the same form for the same visit. */
+  async fileConsent(token: string, consent: { consentFormId: string; title: string; signedAt: string; file: File }): Promise<void> {
+    const body = new FormData();
+    body.append('Token', token);
+    body.append('ConsentFormId', consent.consentFormId);
+    body.append('Title', consent.title);
+    body.append('SignedAt', consent.signedAt);
+    body.append('File', consent.file);
+    try {
       // FormData: axios drops the client's JSON Content-Type so the browser sets the multipart boundary.
-      const uploaded = unwrap(await viaSession((auth) => sessionClient.post(SERVICE_URLSV2.UploadPatientDocuments, body, { headers: asLink(auth) }), session));
-      const documentUri = Array.isArray(uploaded) && uploaded[0] ? str(uploaded[0] as Row, 'DocumentName') : undefined;
-      if (!documentUri) throw undefined;
-      await viaSession((auth) => sessionClient.post(SERVICE_URLSV2.AddDocument, {
-        patientId: Number(patientId),
-        displayName: title,
-        documentName: title,
-        fileName: file.name,
-        extension: 'pdf',
-        documentUri,
-        sizeInBytes: file.size,
-        signed: true,
-        showOnPortal: true,
-        isActive: true,
-        date: new Date().toISOString(),
-        shareWithPatient: true,
-        isIncomingReferral: false,
-        comments: '',
-        assignedUsers: []
-      }, { headers: asLink(auth) }), session);
+      await postIntake(token, SERVICE_URLSV2.SmartIntakeFileConsent, body, apiServicesV2.SmartIntakeFileConsent);
     } catch (err) {
       throw toError(err, "Your signature was saved, but the signed copy couldn't be filed. Please let your practice know.");
     }
   },
 
   /** Marks a consent the patient just signed as signed for this link's appointment. */
-  async signConsent(token: string, consentFormId: string, signature: string): Promise<void> {
+  async signConsent(token: string, consentFormId: string, signature: string, signedByName?: string): Promise<void> {
+    // "Signed By" as entered (a parent or guardian signing for the patient): recorded as the signer, so Summit Connect shows it.
+    const name = signedByName?.trim();
     try {
-      await postIntake(token, SERVICE_URLSV2.SmartIntakeSignConsent, { Token: token, ConsentFormId: Number(consentFormId), Signature: signature }, apiServicesV2.SmartIntakeSignConsent);
+      await postIntake(
+        token,
+        SERVICE_URLSV2.SmartIntakeSignConsent,
+        { Token: token, ConsentFormId: Number(consentFormId), Signature: signature, ...(name ? { SignedByName: name.slice(0, 100) } : {}) },
+        apiServicesV2.SmartIntakeSignConsent
+      );
     } catch (err) {
       throw toError(err, "Your signature couldn't be saved for this visit. Please try again.");
     }

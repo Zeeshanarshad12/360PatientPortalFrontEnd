@@ -91,14 +91,22 @@ export type WizardStep =
       label: string;
       consent: IntakeConsent;
       patientId: string;
-      /** The visit's patient, to pre-fill the form's name / date-of-birth blanks. */
-      prefill: { name: string; dateOfBirth: string };
+      /** The visit's patient: fills the form's name / date-of-birth blanks and merge tags, and "Signed By". */
+      prefill: { name: string; firstName: string; lastName: string; dateOfBirth: string };
+      /** "<form name> - visit <date>": the signed PDF's title (Summit Connect matches it to the visit by the form name). */
       documentTitle: string;
-      sign: (signature: string) => Promise<void>;
+      /** Records the signature for this visit (PatientPortal/SignConsent). */
+      /** Records the signature for this visit; `signedByName` = who signed ("Signed By"). */
+      sign: (signature: string, signedByName?: string) => Promise<void>;
       /** Intake session only: loads the form's text through the link instead of the portal's consent API. */
       loadContent?: () => Promise<Record<string, unknown>[]>;
-      /** Intake session only: files the signed PDF to the patient's documents through the link. */
-      fileDocument?: (file: File) => Promise<void>;
+      /** The practice's consent-form tag values for this visit, by tag name (Input<Tag> blanks). */
+      loadTags: (tagNames: string[]) => Promise<Record<string, string>>;
+      /** Files the signed PDF to the patient's documents (Save & Next), replacing an earlier copy of it for this visit. */
+      fileDocument: (file: File, signedAt: string) => Promise<void>;
+      /** Portal sign-in only: saves the signed form as the patient's signed copy (dbo.SignedConsentForms), as the Consent Forms
+       * page does - so that page shows it signed. An intake session can't (no portal sign-in). */
+      saveSignedCopy?: (html: string, signature: string, signedBy?: string) => Promise<void>;
     };
 
 /** The steps that save answers through SubmitSection (every kind but consent). */

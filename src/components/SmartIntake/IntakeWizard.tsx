@@ -8,6 +8,8 @@ import {
   Typography
 } from '@mui/material';
 import SnackbarUtils from '@/content/snackbar';
+import { useDispatch } from '@/store/index';
+import { saveConsentForm } from '@/slices/patientprofileslice';
 import { intakeApi, IntakeApiError, usingIntakeSession } from './api';
 import { buildSteps, type IntakeSearches } from './buildSteps';
 import type {
@@ -109,6 +111,7 @@ function Message({
  */
 export function IntakeWizard({ token }: { token: string }) {
   const [form, setForm] = useState<IntakeForm | null>(null);
+  const dispatch = useDispatch();
   const [error, setError] = useState<IntakeApiError | null>(null);
 
   useEffect(() => {
@@ -156,17 +159,37 @@ export function IntakeWizard({ token }: { token: string }) {
         );
         return [...new Set(payers.map((p) => p.name))];
       },
-      signConsent: (consentFormId, signature) =>
-        intakeApi.signConsent(token, consentFormId, signature),
+      signConsent: (consentFormId, signature, signedByName) =>
+        intakeApi.signConsent(token, consentFormId, signature, signedByName),
       consentContent: usingIntakeSession(token)
         ? (consentFormId) => intakeApi.getConsentContent(token, consentFormId)
         : undefined,
-      fileConsent: usingIntakeSession(token)
-        ? (patientId, title, file) =>
-            intakeApi.fileConsentDocument(token, patientId, title, file)
-        : undefined
+      consentTags: (tagNames) => intakeApi.getConsentTagValues(token, tagNames),
+      // A portal sign-in also keeps the signed form as the patient's signed copy (dbo.SignedConsentForms, PatientPortal/
+      // SubmitConsentForm), as the Consent Forms page saves it; an intake session has no portal sign-in to do that with.
+      saveSignedCopy: usingIntakeSession(token)
+        ? undefined
+        : async (consentFormId, title, html, signature, signedBy) => {
+            const res = await dispatch(
+              saveConsentForm({
+                PatientID: Number(form?.patientId),
+                FormID: consentFormId,
+                Title: title,
+                Content: html,
+                Signature: signature,
+                SignedByName: signedBy ?? null,
+                Status: 'Signed',
+                SignedDate: new Date().toISOString()
+              })
+            );
+            const result = (res?.payload as { result?: unknown } | undefined)?.result;
+            if (result !== 'success')
+              throw new Error(typeof result === 'string' && result ? result : "Your signed copy couldn't be saved. Please try again.");
+          },
+      fileConsent: (consentFormId, title, signedAt, file) =>
+        intakeApi.fileConsent(token, { consentFormId, title, signedAt, file })
     }),
-    [token]
+    [token, dispatch, form?.patientId]
   );
   const steps = useMemo(
     () => (form ? buildSteps(form, searches) : []),
@@ -274,7 +297,7 @@ export function IntakeWizard({ token }: { token: string }) {
             <> with {form.appointment.providerName}</>
           )}
           {start && !Number.isNaN(start.getTime()) && (
-            <> on {format(start, "EEEE, MMM d 'at' h:mm a")}</>
+            <> on {format(start, "EEEE, MMM d, yyyy 'at' h:mm a")}</>
           )}
           .
         </>

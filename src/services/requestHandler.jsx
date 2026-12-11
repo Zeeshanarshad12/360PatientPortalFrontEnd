@@ -613,6 +613,13 @@ const SmartIntakeSearchPayers = (data) =>
   post(SERVICE_URLSV2.SmartIntakeSearchPayers, data, { feature: featureConstants.static, ApiVersion2Req: true });
 
 // ZIP -> city/state (the EHR's ZipState lookup) for the Demographics address fields.
+const SmartIntakeConsentTagValues = (data) =>
+  post(SERVICE_URLSV2.SmartIntakeConsentTagValues, data, { feature: featureConstants.static, ApiVersion2Req: true });
+
+// multipart/form-data: Token, ConsentFormId, Title, SignedAt, File (the signed PDF).
+const SmartIntakeFileConsent = (data) =>
+  post(SERVICE_URLSV2.SmartIntakeFileConsent, data, { feature: featureConstants.static, ApiVersion2Req: true });
+
 const SmartIntakeSearchZip = (zipCode) =>
   get(`${SERVICE_URLSV2.SmartIntakeSearchZip}?zipCode=${encodeURIComponent(zipCode)}`, {}, { feature: featureConstants.static, ApiVersion2Req: true });
 
@@ -695,7 +702,9 @@ const apiServicesV2 = {
   SmartIntakeGetIntakeLink,
   SmartIntakeSearchDrugs,
   SmartIntakeSearchPayers,
-  SmartIntakeSearchZip
+  SmartIntakeSearchZip,
+  SmartIntakeConsentTagValues,
+  SmartIntakeFileConsent
 };
 
 export default apiServicesV2;
