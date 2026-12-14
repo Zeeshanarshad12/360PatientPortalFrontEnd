@@ -10,11 +10,15 @@ import {
   DialogContent,
   DialogContentText,
   DialogTitle,
+  FormControlLabel,
+  Radio,
+  RadioGroup,
   Stack,
   TextField,
   Typography
 } from '@mui/material';
 import CheckCircleOutlineIcon from '@mui/icons-material/CheckCircleOutline';
+import AddPhotoAlternateOutlinedIcon from '@mui/icons-material/AddPhotoAlternateOutlined';
 import { useDispatch } from '@/store/index';
 import { GetConsentFormContent } from '@/slices/patientprofileslice';
 import { ConsentBody, consentTexts } from './ConsentBody';
@@ -23,6 +27,23 @@ import { SignaturePad } from './SignaturePad';
 import type { IntakeConsent } from './types';
 
 type Row = Record<string, unknown>;
+
+/** How the patient signs: draw on the pad, or upload a photo of their signature (Summit Connect's patient-link
+ * dialog; the Tablet View draws only). The witness always draws. */
+type SignMode = 'signature' | 'photograph';
+
+// The formats the portal's Consent Forms signature dialog accepts; a photo is kept as a data URL, so cap it.
+const PHOTO_TYPES = ['image/png', 'image/jpeg'];
+const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error ?? new Error("Couldn't read the photo"));
+    reader.readAsDataURL(file);
+  });
+}
 
 /** HTML a form may still be stored as (older forms): its text, a line per block, for ConsentBody's plain-text view. */
 function htmlToText(html: string): string {
@@ -179,6 +200,9 @@ export function ConsentStep({
 
   const [open, setOpen] = useState(false);
   const [drawn, setDrawn] = useState<string | null>(null);
+  const [mode, setMode] = useState<SignMode>('signature');
+  const [photo, setPhoto] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
   const [signerName, setSignerName] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -242,6 +266,27 @@ export function ConsentStep({
   const needsWitness = !!plan?.hasWitnessLine;
   const witnessStep = needsWitness && step === 'witness';
   const witnessReady = !!witnessDrawn && !!witnessName.trim();
+  // The patient's signature as chosen: drawn on the pad, or the uploaded photo.
+  const chosen = mode === 'signature' ? drawn : photo;
+
+  async function pickPhoto(file: File | undefined) {
+    if (fileRef.current) fileRef.current.value = '';
+    if (!file) return;
+    if (!PHOTO_TYPES.includes(file.type)) {
+      setError('Choose a PNG or JPEG photo of your signature.');
+      return;
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+      setError('That photo is too large — choose one under 5 MB.');
+      return;
+    }
+    try {
+      setPhoto(await readAsDataUrl(file));
+      setError(null);
+    } catch {
+      setError("Couldn't read that photo. Please try another.");
+    }
+  }
 
   /** Closes the dialog; a Save & Next waiting on it gets the signed copy, or null (closed without signing). */
   function closeDialog(copy: SignedCopy | null) {
@@ -254,6 +299,8 @@ export function ConsentStep({
 
   function openDialog() {
     setDrawn(null);
+    setMode('signature');
+    setPhoto(null);
     setSignerName(signedBy || patient.name.trim() || '');
     setStep('patient');
     setWitnessDrawn(null);
@@ -288,7 +335,7 @@ export function ConsentStep({
   }));
 
   async function save() {
-    if (!drawn || needsName) return;
+    if (!chosen || needsName) return;
     // A witnessed form: the patient's signature first, then on to the witness's - nothing is saved until both are in.
     if (needsWitness && step === 'patient') {
       setError(null);
@@ -301,12 +348,12 @@ export function ConsentStep({
     try {
       const name = signerName.trim();
       const signedWitness = needsWitness && witnessDrawn ? { signature: witnessDrawn, name: witnessName.trim() } : null;
-      await onSign(drawn, name, signedWitness);
+      await onSign(chosen, name, signedWitness);
       changed.current = true;
       // Read before the form re-renders signed: the typed values and the still-empty signature lines. Not filed now - Save &
       // Next files it, with the form as it is then; a Save & Next waiting on this signature goes on with it.
-      const html = signedFormHtml(contentRef.current, drawn, name, signedWitness);
-      closeDialog(html ? { html, signature: drawn, signedBy: name, changed: true } : null);
+      const html = signedFormHtml(contentRef.current, chosen, name, signedWitness);
+      closeDialog(html ? { html, signature: chosen, signedBy: name, changed: true } : null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Your signature couldn't be saved. Please try again.");
     } finally {
@@ -393,8 +440,8 @@ export function ConsentStep({
             {witnessStep
               ? 'Step 2 of 2: the witness signs in the box below. The form is signed once both signatures are in.'
               : needsWitness
-              ? `Step 1 of 2: sign in the box below; a witness signs next.${signature ? ' The new signatures replace the ones on the form.' : ''}`
-              : `Sign in the box below with your finger, a stylus or the mouse.${signature ? ' The new signature replaces the one on the form.' : ''}`}
+              ? `Step 1 of 2: sign in the box below or upload a photo of your signature; a witness signs next.${signature ? ' The new signatures replace the ones on the form.' : ''}`
+              : `Sign in the box below with your finger, a stylus or the mouse, or upload a photo of your signature.${signature ? ' The new signature replaces the one on the form.' : ''}`}
           </DialogContentText>
 
           {askToContinue && !witnessStep && (
@@ -422,6 +469,18 @@ export function ConsentStep({
           )}
 
           <Stack spacing={2} sx={{ display: witnessStep ? 'none' : undefined }}>
+            <RadioGroup
+              row
+              aria-label="How To Sign"
+              value={mode}
+              onChange={(e) => {
+                setMode(e.target.value as SignMode);
+                setError(null);
+              }}
+            >
+              <FormControlLabel value="signature" control={<Radio size="small" />} label="Signature" />
+              <FormControlLabel value="photograph" control={<Radio size="small" />} label="Upload eSignature" />
+            </RadioGroup>
             <TextField
               label="Signed By"
               value={signerName}
@@ -433,7 +492,51 @@ export function ConsentStep({
               fullWidth
             />
             {error && !witnessStep && <Alert severity="error">{error}</Alert>}
-            <SignaturePad key={`p${padKey}`} onSignature={setDrawn} />
+            {/* Kept mounted (just hidden) so a drawn signature survives switching to Photograph and back. */}
+            <Box sx={{ display: mode === 'signature' ? undefined : 'none' }}>
+              <SignaturePad key={`p${padKey}`} onSignature={setDrawn} />
+            </Box>
+            {mode === 'photograph' && (
+              <Box>
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept={PHOTO_TYPES.join(',')}
+                  hidden
+                  aria-label="Photo Of Your Signature"
+                  onChange={(e) => pickPhoto(e.target.files?.[0])}
+                />
+                <Button variant="outlined" startIcon={<AddPhotoAlternateOutlinedIcon />} onClick={() => fileRef.current?.click()} sx={{ textTransform: 'none' }}>
+                  Choose Photo
+                </Button>
+                {photo && (
+                  <>
+                    <Box
+                      sx={{
+                        mt: 1.5,
+                        height: 160,
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        overflow: 'hidden',
+                        borderRadius: 1,
+                        border: '1px dashed',
+                        borderColor: 'grey.400',
+                        bgcolor: 'grey.50'
+                      }}
+                    >
+                      {/* eslint-disable-next-line @next/next/no-img-element -- a data URL, not an optimizable asset */}
+                      <img src={photo} alt="Your Uploaded Signature" style={{ maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' }} />
+                    </Box>
+                    <Box sx={{ mt: 0.5, display: 'flex', justifyContent: 'flex-end' }}>
+                      <Button size="small" onClick={() => setPhoto(null)} sx={{ textTransform: 'none' }}>
+                        Clear Photo
+                      </Button>
+                    </Box>
+                  </>
+                )}
+              </Box>
+            )}
           </Stack>
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
@@ -452,7 +555,7 @@ export function ConsentStep({
               Cancel
             </Button>
           )}
-          <Button variant="contained" disabled={!drawn || needsName || saving || (witnessStep && !witnessReady)} onClick={save}>
+          <Button variant="contained" disabled={!chosen || needsName || saving || (witnessStep && !witnessReady)} onClick={save}>
             {saving ? 'Saving…' : needsWitness && !witnessStep ? 'Next: Witness' : 'Save'}
           </Button>
         </DialogActions>
