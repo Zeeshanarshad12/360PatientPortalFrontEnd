@@ -28,8 +28,8 @@ import type { IntakeConsent } from './types';
 
 type Row = Record<string, unknown>;
 
-/** How the patient signs: draw on the pad, or upload a photo of their signature (Summit Connect's patient-link
- * dialog; the Tablet View draws only). The witness always draws. */
+/** How the patient or the witness signs: draw on the pad, or upload a photo of the signature (Summit Connect's
+ * patient-link dialog; the Tablet View draws only). */
 type SignMode = 'signature' | 'photograph';
 
 // The formats the portal's Consent Forms signature dialog accepts; a photo is kept as a data URL, so cap it.
@@ -43,6 +43,112 @@ function readAsDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error("Couldn't read the photo"));
     reader.readAsDataURL(file);
   });
+}
+
+/**
+ * One signer's signature: Signature (draw on the pad) or Upload eSignature (a PNG / JPEG photo of it). `onChange` gets the
+ * chosen one as a data URL (null while there's none); `onError` a problem with the picked photo (null once it's fixed).
+ * Remount it (a new `key`) to start empty. A drawn signature survives switching to the upload and back.
+ */
+function SignatureInput({
+  padLabel,
+  onChange,
+  onError
+}: {
+  padLabel?: string;
+  onChange: (value: string | null) => void;
+  onError: (message: string | null) => void;
+}) {
+  const [mode, setMode] = useState<SignMode>('signature');
+  const [drawn, setDrawn] = useState<string | null>(null);
+  const [photo, setPhoto] = useState<string | null>(null);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const chosen = mode === 'signature' ? drawn : photo;
+
+  useEffect(() => {
+    onChange(chosen);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- report the chosen value only when it changes
+  }, [chosen]);
+
+  async function pickPhoto(file: File | undefined) {
+    if (fileRef.current) fileRef.current.value = '';
+    if (!file) return;
+    if (!PHOTO_TYPES.includes(file.type)) {
+      onError('Choose a PNG or JPEG photo of the signature.');
+      return;
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+      onError('That photo is too large — choose one under 5 MB.');
+      return;
+    }
+    try {
+      setPhoto(await readAsDataUrl(file));
+      onError(null);
+    } catch {
+      onError("Couldn't read that photo. Please try another.");
+    }
+  }
+
+  return (
+    <Stack spacing={2}>
+      <RadioGroup
+        row
+        aria-label="How To Sign"
+        value={mode}
+        onChange={(e) => {
+          setMode(e.target.value as SignMode);
+          onError(null);
+        }}
+      >
+        <FormControlLabel value="signature" control={<Radio size="small" />} label="Signature" />
+        <FormControlLabel value="photograph" control={<Radio size="small" />} label="Upload eSignature" />
+      </RadioGroup>
+      <Box sx={{ display: mode === 'signature' ? undefined : 'none' }}>
+        <SignaturePad label={padLabel} onSignature={setDrawn} />
+      </Box>
+      {mode === 'photograph' && (
+        <Box>
+          <input
+            ref={fileRef}
+            type="file"
+            accept={PHOTO_TYPES.join(',')}
+            hidden
+            aria-label="Photo Of The Signature"
+            onChange={(e) => pickPhoto(e.target.files?.[0])}
+          />
+          <Button variant="outlined" startIcon={<AddPhotoAlternateOutlinedIcon />} onClick={() => fileRef.current?.click()} sx={{ textTransform: 'none' }}>
+            Choose Photo
+          </Button>
+          {photo && (
+            <>
+              <Box
+                sx={{
+                  mt: 1.5,
+                  height: 160,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  overflow: 'hidden',
+                  borderRadius: 1,
+                  border: '1px dashed',
+                  borderColor: 'grey.400',
+                  bgcolor: 'grey.50'
+                }}
+              >
+                {/* eslint-disable-next-line @next/next/no-img-element -- a data URL, not an optimizable asset */}
+                <img src={photo} alt="Uploaded Signature" style={{ maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' }} />
+              </Box>
+              <Box sx={{ mt: 0.5, display: 'flex', justifyContent: 'flex-end' }}>
+                <Button size="small" onClick={() => setPhoto(null)} sx={{ textTransform: 'none' }}>
+                  Clear Photo
+                </Button>
+              </Box>
+            </>
+          )}
+        </Box>
+      )}
+    </Stack>
+  );
 }
 
 /** HTML a form may still be stored as (older forms): its text, a line per block, for ConsentBody's plain-text view. */
@@ -199,10 +305,8 @@ export function ConsentStep({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [open, setOpen] = useState(false);
-  const [drawn, setDrawn] = useState<string | null>(null);
-  const [mode, setMode] = useState<SignMode>('signature');
-  const [photo, setPhoto] = useState<string | null>(null);
-  const fileRef = useRef<HTMLInputElement>(null);
+  // The patient's signature as chosen in SignatureInput: drawn on the pad, or an uploaded photo.
+  const [chosen, setChosen] = useState<string | null>(null);
   const [signerName, setSignerName] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -266,27 +370,6 @@ export function ConsentStep({
   const needsWitness = !!plan?.hasWitnessLine;
   const witnessStep = needsWitness && step === 'witness';
   const witnessReady = !!witnessDrawn && !!witnessName.trim();
-  // The patient's signature as chosen: drawn on the pad, or the uploaded photo.
-  const chosen = mode === 'signature' ? drawn : photo;
-
-  async function pickPhoto(file: File | undefined) {
-    if (fileRef.current) fileRef.current.value = '';
-    if (!file) return;
-    if (!PHOTO_TYPES.includes(file.type)) {
-      setError('Choose a PNG or JPEG photo of your signature.');
-      return;
-    }
-    if (file.size > MAX_PHOTO_BYTES) {
-      setError('That photo is too large — choose one under 5 MB.');
-      return;
-    }
-    try {
-      setPhoto(await readAsDataUrl(file));
-      setError(null);
-    } catch {
-      setError("Couldn't read that photo. Please try another.");
-    }
-  }
 
   /** Closes the dialog; a Save & Next waiting on it gets the signed copy, or null (closed without signing). */
   function closeDialog(copy: SignedCopy | null) {
@@ -298,9 +381,7 @@ export function ConsentStep({
   }
 
   function openDialog() {
-    setDrawn(null);
-    setMode('signature');
-    setPhoto(null);
+    setChosen(null);
     setSignerName(signedBy || patient.name.trim() || '');
     setStep('patient');
     setWitnessDrawn(null);
@@ -438,7 +519,7 @@ export function ConsentStep({
         <DialogContent>
           <DialogContentText sx={{ mb: 2 }}>
             {witnessStep
-              ? 'Step 2 of 2: the witness signs in the box below. The form is signed once both signatures are in.'
+              ? 'Step 2 of 2: the witness signs in the box below or uploads a photo of their signature. The form is signed once both signatures are in.'
               : needsWitness
               ? `Step 1 of 2: sign in the box below or upload a photo of your signature; a witness signs next.${signature ? ' The new signatures replace the ones on the form.' : ''}`
               : `Sign in the box below with your finger, a stylus or the mouse, or upload a photo of your signature.${signature ? ' The new signature replaces the one on the form.' : ''}`}
@@ -464,23 +545,11 @@ export function ConsentStep({
                 fullWidth
               />
               {error && <Alert severity="error">{error}</Alert>}
-              <SignaturePad key={`w${padKey}`} label="Witness Signature Pad" onSignature={setWitnessDrawn} />
+              <SignatureInput key={`w${padKey}`} padLabel="Witness Signature Pad" onChange={setWitnessDrawn} onError={setError} />
             </Stack>
           )}
 
           <Stack spacing={2} sx={{ display: witnessStep ? 'none' : undefined }}>
-            <RadioGroup
-              row
-              aria-label="How To Sign"
-              value={mode}
-              onChange={(e) => {
-                setMode(e.target.value as SignMode);
-                setError(null);
-              }}
-            >
-              <FormControlLabel value="signature" control={<Radio size="small" />} label="Signature" />
-              <FormControlLabel value="photograph" control={<Radio size="small" />} label="Upload eSignature" />
-            </RadioGroup>
             <TextField
               label="Signed By"
               value={signerName}
@@ -492,51 +561,7 @@ export function ConsentStep({
               fullWidth
             />
             {error && !witnessStep && <Alert severity="error">{error}</Alert>}
-            {/* Kept mounted (just hidden) so a drawn signature survives switching to Photograph and back. */}
-            <Box sx={{ display: mode === 'signature' ? undefined : 'none' }}>
-              <SignaturePad key={`p${padKey}`} onSignature={setDrawn} />
-            </Box>
-            {mode === 'photograph' && (
-              <Box>
-                <input
-                  ref={fileRef}
-                  type="file"
-                  accept={PHOTO_TYPES.join(',')}
-                  hidden
-                  aria-label="Photo Of Your Signature"
-                  onChange={(e) => pickPhoto(e.target.files?.[0])}
-                />
-                <Button variant="outlined" startIcon={<AddPhotoAlternateOutlinedIcon />} onClick={() => fileRef.current?.click()} sx={{ textTransform: 'none' }}>
-                  Choose Photo
-                </Button>
-                {photo && (
-                  <>
-                    <Box
-                      sx={{
-                        mt: 1.5,
-                        height: 160,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        overflow: 'hidden',
-                        borderRadius: 1,
-                        border: '1px dashed',
-                        borderColor: 'grey.400',
-                        bgcolor: 'grey.50'
-                      }}
-                    >
-                      {/* eslint-disable-next-line @next/next/no-img-element -- a data URL, not an optimizable asset */}
-                      <img src={photo} alt="Your Uploaded Signature" style={{ maxHeight: '100%', maxWidth: '100%', objectFit: 'contain' }} />
-                    </Box>
-                    <Box sx={{ mt: 0.5, display: 'flex', justifyContent: 'flex-end' }}>
-                      <Button size="small" onClick={() => setPhoto(null)} sx={{ textTransform: 'none' }}>
-                        Clear Photo
-                      </Button>
-                    </Box>
-                  </>
-                )}
-              </Box>
-            )}
+            <SignatureInput key={`p${padKey}`} onChange={setChosen} onError={setError} />
           </Stack>
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
