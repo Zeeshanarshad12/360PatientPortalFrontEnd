@@ -44,6 +44,133 @@ interface Document {
   documentUri: string;
 }
 
+const MIME_TYPES: Record<string, string> = {
+  pdf: 'application/pdf',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  tif: 'image/tiff',
+  tiff: 'image/tiff',
+  txt: 'text/plain',
+  rtf: 'application/rtf',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+};
+
+const PREVIEWABLE_MIME_TYPES = [
+  'application/pdf',
+  'image/jpeg',
+  'image/png',
+  'image/gif',
+  'image/bmp'
+];
+
+// Files rendered to HTML in the browser instead of by the doc viewer: Word
+// types (its MS Office renderer needs a public URL) and TIFF (its decoder
+// skips Fax G3/G4, LZW and JPEG compression, so scans show random pixels).
+const HTML_RENDERED_MIME_TYPES = [
+  'application/rtf',
+  'application/msword',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  'image/tiff'
+];
+
+type HtmlDocKind = 'rtf' | 'docx' | 'doc' | 'tiff';
+
+// Detect the real format from the file's first bytes; .doc files are often
+// RTF or DOCX saved with a .doc extension.
+const detectHtmlDocKind = async (blob: Blob): Promise<HtmlDocKind | null> => {
+  const bytes = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+  const head = String.fromCharCode(...Array.from(bytes));
+  if (head.startsWith('{\\rtf')) return 'rtf';
+  if (head.startsWith('PK')) return 'docx';
+  if (head.startsWith('II*\0') || head.startsWith('MM\0*')) return 'tiff';
+  if (head.startsWith('\xD0\xCF\x11\xE0')) return 'doc'; // legacy binary Word
+  return null;
+};
+
+// Decodes every page of a TIFF to a PNG data URL.
+const renderTiffPages = async (buffer: ArrayBuffer): Promise<string[]> => {
+  const UTIF = (await import('utif')).default;
+  const ifds = UTIF.decode(buffer);
+  const pages: string[] = [];
+  for (const ifd of ifds) {
+    UTIF.decodeImage(buffer, ifd, ifds);
+    if (!ifd.width || !ifd.height) continue; // not an image page
+    const canvas = document.createElement('canvas');
+    canvas.width = ifd.width;
+    canvas.height = ifd.height;
+    const ctx = canvas.getContext('2d')!;
+    const imageData = ctx.createImageData(ifd.width, ifd.height);
+    imageData.data.set(UTIF.toRGBA8(ifd));
+    ctx.putImageData(imageData, 0, 0);
+    pages.push(canvas.toDataURL('image/png'));
+  }
+  if (!pages.length) throw new Error('TIFF has no image pages');
+  return pages;
+};
+
+// Extracts the main body text of a legacy binary .doc (Word 97-2003) from its
+// piece table. Formatting is not recovered - same as SummitEHR's text-only view.
+const extractLegacyDocText = async (buffer: ArrayBuffer): Promise<string> => {
+  const CFB = await import('cfb');
+  const cfb = CFB.read(new Uint8Array(buffer), { type: 'array' });
+  const streamBytes = (name: string) => {
+    const entry = CFB.find(cfb, name);
+    if (!entry?.content) throw new Error(`Missing ${name} stream`);
+    return Uint8Array.from(entry.content as ArrayLike<number>);
+  };
+
+  const word = streamBytes('WordDocument');
+  const wordView = new DataView(word.buffer);
+  const flags = wordView.getUint16(0x0a, true);
+  if (flags & 0x0100) throw new Error('Encrypted .doc');
+  const table = streamBytes(flags & 0x0200 ? '1Table' : '0Table');
+  const tableView = new DataView(table.buffer);
+
+  const ccpText = wordView.getInt32(0x4c, true); // main document length (chars)
+  const fcClx = wordView.getUint32(0x1a2, true);
+  const lcbClx = wordView.getUint32(0x1a6, true);
+
+  // Clx: skip property runs (0x01) to reach the piece table (0x02)
+  let pos = fcClx;
+  while (pos < fcClx + lcbClx && table[pos] === 0x01) {
+    pos += 3 + tableView.getUint16(pos + 1, true);
+  }
+  if (table[pos] !== 0x02) throw new Error('Piece table not found');
+  const lcb = tableView.getUint32(pos + 1, true);
+  const plc = pos + 5;
+  const pieceCount = (lcb - 4) / 12;
+
+  const cp1252 = new TextDecoder('windows-1252');
+  const utf16 = new TextDecoder('utf-16le');
+  let text = '';
+  for (let i = 0; i < pieceCount && text.length < ccpText; i++) {
+    const cpStart = tableView.getUint32(plc + i * 4, true);
+    const cpEnd = tableView.getUint32(plc + (i + 1) * 4, true);
+    const fcRaw = tableView.getUint32(plc + (pieceCount + 1) * 4 + i * 8 + 2, true);
+    const chars = cpEnd - cpStart;
+    if (fcRaw & 0x40000000) {
+      const fc = (fcRaw & ~0x40000000) / 2;
+      text += cp1252.decode(word.subarray(fc, fc + chars));
+    } else {
+      text += utf16.decode(word.subarray(fcRaw, fcRaw + chars * 2));
+    }
+  }
+  text = text.slice(0, ccpText);
+
+  // Field codes: keep the displayed result, drop the instruction
+  // (0x13 instruction 0x14 result 0x15).
+  text = text.replace(/\x13[^\x13\x14\x15]*\x14/g, '').replace(/\x13[^\x13\x15]*\x15/g, '');
+  return text
+    .replace(/\x07\r?/g, '\t') // table cell / row marks
+    .replace(/[\r\x0b\x0c]/g, '\n') // paragraph, line and page breaks
+    .replace(/[\x00-\x08\x0e-\x1f]/g, '')
+    .trim();
+};
+
 interface BodyProps {
   dateRange: string;
   selectedTypeId: number | null;
@@ -61,7 +188,13 @@ const DocumentsBody: React.FC<BodyProps> = ({ dateRange, selectedTypeId }) => {
   const [docUrl, setDocUrl] = useState<string | null>(null);
   const [docType, setDocType] = useState<string>('');
 
+  const [htmlDoc, setHtmlDoc] = useState<{
+    kind: HtmlDocKind;
+    blob: Blob;
+  } | null>(null);
+
   const viewerRef = useRef<DocViewerRef>(null);
+  const htmlContainerRef = useRef<HTMLDivElement>(null);
 
   const { patientId, practiceId } = useCurrentPatient();
 
@@ -155,41 +288,124 @@ const DocumentsBody: React.FC<BodyProps> = ({ dateRange, selectedTypeId }) => {
     setAnchorEl(null);
   };
 
+  // Extension is taken from documentUri (the stored file name); documentName is
+  // a user-entered title and usually has no extension.
+  const getExtension = (fileName: string = ''): string => {
+    const name = fileName.split('?')[0].split('/').pop() || '';
+    return name.includes('.') ? name.split('.').pop()!.toLowerCase() : '';
+  };
+
   const getMimeTypeFromExtension = (fileName: string): string => {
-    const ext = fileName.split('.').pop()?.toLowerCase();
-    switch (ext) {
-      case 'pdf':
-        return 'application/pdf';
-      case 'jpg':
-      case 'jpeg':
-        return 'image/jpeg';
-      case 'png':
-        return 'image/png';
-      default:
-        return 'application/octet-stream';
-    }
+    return MIME_TYPES[getExtension(fileName)] || 'application/octet-stream';
+  };
+
+  // Types the doc viewer can render from a blob URL. DOC/DOCX/RTF are not in
+  // this list: its MS Office renderer needs a publicly reachable URL and fails
+  // (blank/crashed iframe) with a blob URL, so they are rendered to HTML.
+  const isPreviewable = (mimeType: string) =>
+    PREVIEWABLE_MIME_TYPES.includes(mimeType);
+
+  const isHtmlRendered = (mimeType: string) =>
+    HTML_RENDERED_MIME_TYPES.includes(mimeType);
+
+  // Render RTF/DOCX into the viewer once the file is fetched
+  useEffect(() => {
+    const container = htmlContainerRef.current;
+    if (!htmlDoc || !container) return;
+
+    let cancelled = false;
+    container.innerHTML = '';
+
+    const render = async () => {
+      try {
+        if (htmlDoc.kind === 'rtf') {
+          const { RTFJS } = await import('rtf.js');
+          RTFJS.loggingEnabled(false);
+          const rtfDoc = new RTFJS.Document(
+            await htmlDoc.blob.arrayBuffer(),
+            {}
+          );
+          const elements = await rtfDoc.render();
+          if (!cancelled) container.append(...elements);
+        } else if (htmlDoc.kind === 'tiff') {
+          const pages = await renderTiffPages(await htmlDoc.blob.arrayBuffer());
+          if (cancelled) return;
+          pages.forEach((src, i) => {
+            const img = document.createElement('img');
+            img.src = src;
+            img.alt = `Page ${i + 1}`;
+            img.style.cssText =
+              'display:block;max-width:100%;margin:0 auto 16px;';
+            container.append(img);
+          });
+        } else if (htmlDoc.kind === 'doc') {
+          const text = await extractLegacyDocText(
+            await htmlDoc.blob.arrayBuffer()
+          );
+          if (cancelled) return;
+          const note = document.createElement('p');
+          note.textContent =
+            "Formatting isn't available for legacy .doc files — showing text only.";
+          note.style.cssText = 'color:#888;font-size:12px;margin:0 0 12px;';
+          const body = document.createElement('div');
+          body.textContent = text;
+          body.style.cssText = 'white-space:pre-wrap;word-break:break-word;';
+          container.append(note, body);
+        } else {
+          const { renderAsync } = await import('docx-preview');
+          if (!cancelled) await renderAsync(htmlDoc.blob, container, container);
+        }
+      } catch (err) {
+        console.error('Error rendering document:', err);
+        if (!cancelled) {
+          setHtmlDoc(null);
+          setDocType('application/octet-stream');
+        }
+      }
+    };
+
+    render();
+    return () => {
+      cancelled = true;
+    };
+  }, [htmlDoc]);
+
+  const fetchDocumentBlob = async (doc: Document): Promise<Blob> => {
+    const response = await axios({
+      url:
+        BASEURLV2 +
+        `patientportal/downloadpatientdocument?fileName=${doc.documentUri}`,
+      method: 'GET',
+      responseType: 'blob',
+      headers: { Authorization: `Bearer ${getToken()}` }
+    });
+    // Re-type the blob so the browser/viewer knows the real format
+    // (the API may return application/octet-stream).
+    return new Blob([response.data], {
+      type: getMimeTypeFromExtension(doc.documentUri)
+    });
   };
 
   const handleView = async () => {
     if (!menuDoc) return;
 
+    const mimeType = getMimeTypeFromExtension(menuDoc.documentUri);
+    setDocType(mimeType);
+    setDocUrl(null);
+    setHtmlDoc(null);
+    setOpenViewerDialog(true);
+    if (!isPreviewable(mimeType) && !isHtmlRendered(mimeType)) return;
+
     setDocLoading(true);
     try {
-      const mimeType = getMimeTypeFromExtension(menuDoc?.documentUri);
-
-      const response = await axios({
-        url:
-          BASEURLV2 +
-          `patientportal/downloadpatientdocument?fileName=${menuDoc?.documentUri}`,
-        method: 'GET',
-        responseType: 'blob',
-        headers: { Authorization: `Bearer ${getToken()}` }
-      });
-
-      const imageUrl = URL.createObjectURL(response.data);
-      setDocUrl(imageUrl);
-      setDocType(mimeType);
-      setOpenViewerDialog(true);
+      const blob = await fetchDocumentBlob(menuDoc);
+      if (isHtmlRendered(mimeType)) {
+        const kind = await detectHtmlDocKind(blob);
+        if (kind) setHtmlDoc({ kind, blob });
+        else setDocType('application/octet-stream');
+      } else {
+        setDocUrl(URL.createObjectURL(blob));
+      }
     } catch (err) {
       console.error('Error viewing document:', err);
     } finally {
@@ -201,98 +417,90 @@ const DocumentsBody: React.FC<BodyProps> = ({ dateRange, selectedTypeId }) => {
     if (!menuDoc) return;
 
     try {
-      const mimeType = getMimeTypeFromExtension(menuDoc?.documentUri);
+      const blob = await fetchDocumentBlob(menuDoc);
+      const url = URL.createObjectURL(blob);
 
-      await axios({
-        url:
-          BASEURLV2 +
-          `patientportal/downloadpatientdocument?fileName=${menuDoc?.documentUri}`,
-        method: 'GET',
-        responseType: 'blob',
-        headers: {
-          Authorization: `Bearer ${getToken()}`
-        }
-      })
-        .then((response) => {
-          const blob = new Blob([response.data], { type: mimeType });
-          const url = URL.createObjectURL(blob);
+      // ensure filename has the original file's extension
+      const ext = getExtension(menuDoc.documentUri);
+      const extension = ext ? `.${ext}` : '';
+      const fileName =
+        !extension ||
+        menuDoc.documentName.toLowerCase().endsWith(extension)
+          ? menuDoc.documentName
+          : menuDoc.documentName + extension;
 
-          // infer extension from MIME type
-          let extension = '';
-          switch (mimeType) {
-            case 'application/pdf':
-              extension = '.pdf';
-              break;
-            case 'image/png':
-              extension = '.png';
-              break;
-            case 'image/jpeg':
-              extension = '.jpg';
-              break;
-            default:
-              extension = '';
-          }
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', fileName);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
 
-          // ensure filename has extension
-          const fileName = menuDoc.documentName.endsWith(extension)
-            ? menuDoc.documentName
-            : menuDoc.documentName + extension;
-
-          const link = document.createElement('a');
-          link.href = url;
-          link.setAttribute('download', fileName);
-          document.body.appendChild(link);
-          link.click();
-          link.remove();
-
-          URL.revokeObjectURL(url);
-        })
-        .catch((err) => {
-          console.error('Error downloading document:', err);
-        })
-        .finally(() => {
-          //handleMenuClose();
-        });
+      URL.revokeObjectURL(url);
     } catch (error) {
       console.error('Error downloading document:', error);
-    } finally {
-      //handleMenuClose();
     }
   };
 
-  const handlePrint = async () => {
-    if (!menuDoc) return;
+  // Prints through a hidden iframe instead of opening the blob URL in a new
+  // tab, so the browser's print header/footer don't show the blob URL.
+  const handlePrint = () => {
+    const htmlContent = htmlDoc ? htmlContainerRef.current?.innerHTML : null;
+    if (!htmlContent && (!docUrl || !isPreviewable(docType))) return;
 
-    try {
-      const mimeType = getMimeTypeFromExtension(menuDoc?.documentUri);
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
 
-      await axios({
-        url:
-          BASEURLV2 +
-          `patientportal/downloadpatientdocument?fileName=${menuDoc?.documentUri}`,
-        method: 'GET',
-        responseType: 'blob',
-        headers: {
-          Authorization: `Bearer ${getToken()}`
-        }
-      })
-        .then((response) => {
-          const blob = new Blob([response.data], { type: mimeType });
-          const url = URL.createObjectURL(blob);
+    const title = (menuDoc?.documentName || 'Document').replace(
+      /[<>&"]/g,
+      ''
+    );
 
-          const printWindow = window.open(url, '_blank');
-          printWindow?.print();
+    const cleanup = () => setTimeout(() => iframe.remove(), 1000);
+    iframe.onload = () => {
+      const win = iframe.contentWindow;
+      if (!win) return;
+      win.addEventListener('afterprint', cleanup);
+      win.focus();
+      win.print();
+    };
 
-          URL.revokeObjectURL(url);
-        })
-        .catch((err) => {
-          console.error('Error downloading document:', err);
-        })
-        .finally(() => {});
-    } catch (error) {
-      console.error('Error downloading document:', error);
-    } finally {
+    if (htmlContent) {
+      // RTF/DOC/DOCX/TIFF: print the HTML already rendered in the viewer.
+      // margin: 0 on @page leaves no room for the browser's header/footer.
+      iframe.srcdoc = `<!doctype html><html><head><title>${title}</title>
+        <style>
+          @page { size: auto; margin: 0; }
+          html, body { margin: 0; padding: 0; }
+          body { padding: 12mm; box-sizing: border-box; }
+          img { max-height: calc(100vh - 24mm); object-fit: contain; page-break-after: always; }
+          img:last-child { page-break-after: auto; }
+          .docx-wrapper { background: none !important; padding: 0 !important; }
+          .docx-wrapper > section.docx { box-shadow: none !important; margin: 0 auto !important; }
+        </style></head>
+        <body>${htmlContent}</body></html>`;
+    } else if (docType === 'application/pdf') {
+      // The browser's PDF viewer prints the PDF itself without page headers.
+      iframe.src = docUrl!;
+    } else {
+      const imgSrc = docUrl;
+      // margin: 0 on @page leaves no room for the browser's header/footer.
+      iframe.srcdoc = `<!doctype html><html><head><title>${title}</title>
+        <style>
+          @page { size: auto; margin: 0; }
+          html, body { margin: 0; padding: 0; }
+          body { padding: 12mm; box-sizing: border-box; }
+          img { display: block; max-width: 100%; max-height: 100vh; margin: 0 auto; object-fit: contain; }
+        </style></head>
+        <body><img src="${imgSrc}" /></body></html>`;
     }
+
+    document.body.appendChild(iframe);
   };
 
   const handleDialogClose = () => {
@@ -451,7 +659,28 @@ const DocumentsBody: React.FC<BodyProps> = ({ dateRange, selectedTypeId }) => {
             p: { xs: 1, sm: 2 }
           }}
         >
-          {docLoading || !docUrl ? (
+          {!isPreviewable(docType) && !isHtmlRendered(docType) ? (
+            <Typography
+              variant="h5"
+              color="text.secondary"
+              sx={{ textAlign: 'center' }}
+            >
+              Preview is not available for this file type. Please download the
+              document to view it.
+            </Typography>
+          ) : htmlDoc ? (
+            <Box
+              ref={htmlContainerRef}
+              sx={{
+                alignSelf: 'stretch',
+                width: '100%',
+                height: '100%',
+                overflow: 'auto',
+                bgcolor: '#fff',
+                p: 2
+              }}
+            />
+          ) : docLoading || !docUrl ? (
             <CircularProgress />
           ) : (
             <DocViewer
@@ -503,6 +732,7 @@ const DocumentsBody: React.FC<BodyProps> = ({ dateRange, selectedTypeId }) => {
           <Button
             variant="outlined"
             onClick={handlePrint}
+            disabled={!htmlDoc && (!isPreviewable(docType) || !docUrl)}
             sx={{ borderRadius: '5px' }}
           >
             Print

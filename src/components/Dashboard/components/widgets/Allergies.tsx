@@ -13,7 +13,7 @@ import { widgetContent } from '@/components/Dashboard/contexts/widgetData';
 import { useDispatch, useSelector } from '@/store/index';
 import { useState, useEffect, useMemo } from 'react';
 import { GetPatientAllergies } from '@/slices/patientprofileslice';
-import CircularProgressLoader from '@/components/ProgressLoaders/components/Circular';
+import WidgetLoadingRows from '@/components/Dashboard/components/WidgetLoadingRows';
 import { useCurrentPatient } from '@/contexts/CurrentPatientContext';
 import { isNull } from '@/utils/functions';
 
@@ -38,7 +38,7 @@ const Allergies: React.FC<Props> = ({ dragHandleProps }) => {
 
           const response = await dispatch(GetPatientAllergies(Obj)).unwrap();
           const data = response.result;
-          setAllergies(data);
+          setAllergies(Array.isArray(data) ? data : []);
         }
       } catch (error) {
         console.error('Error fetching allergies:', error);
@@ -50,40 +50,11 @@ const Allergies: React.FC<Props> = ({ dragHandleProps }) => {
     fetchData();
   }, [dispatch, practiceId, patientId]);
 
-  const getSeverityColor = (severity: string) => {
-    switch (severity.toLowerCase()) {
-      case 'severe':
-        return {
-          bgcolor: '#ffebee',
-          textColor: '#b71c1c',
-          chipColor: '#d32f2f'
-        };
-      case 'mild':
-        return {
-          bgcolor: '#fff3e0',
-          textColor: '#bf360c',
-          chipColor: '#f57c00'
-        };
-      case 'moderate':
-        return {
-          bgcolor: '#e8f5e8',
-          textColor: '#2e7d32',
-          chipColor: '#2e7d32'
-        };
-      default:
-        return {
-          bgcolor: '#f5f5f5',
-          textColor: '#666',
-          chipColor: '#666'
-        };
-    }
-  };
-
   return (
     <>
       {loading ? (
         <Card sx={{ borderRadius: 3 }}>
-          <CardContent sx={{ pb: 1 }}>
+          <CardContent sx={{ p: 1.5, '&:last-child': { pb: 1.5 } }}>
             <Box
               display="flex"
               alignItems="center"
@@ -106,13 +77,13 @@ const Allergies: React.FC<Props> = ({ dragHandleProps }) => {
               alignItems="center"
               height="100%"
             >
-              <CircularProgressLoader />
+              <WidgetLoadingRows />
             </Box>
           </CardContent>
         </Card>
       ) : (
         <Card sx={{ minHeight: 250, borderRadius: 3 }}>
-          <CardContent sx={{ pb: 1 }}>
+          <CardContent sx={{ p: 1.5, '&:last-child': { pb: 1.5 } }}>
             {/* Header with Count */}
             <Box
               display="flex"
@@ -150,17 +121,16 @@ const Allergies: React.FC<Props> = ({ dragHandleProps }) => {
             {/* Scrollable Allergies List */}
             <Box sx={{ maxHeight: 350, overflowY: 'auto', pr: 1 }}>
               {allergies.map((allergy: any, index: number) => {
-                const colors = getSeverityColor(allergy.severity);
                 return (
                   <Box
                     key={index}
                     sx={{
                       border: '1px solid #e0e0e0',
                       borderRadius: 2,
-                      p: 2,
+                      p: 1.5,
                       mb: 1,
                       position: 'relative',
-                      bgcolor: colors.bgcolor
+                      bgcolor: '#fafafa'
                     }}
                   >
                     {/* Allergy Details */}
@@ -168,7 +138,6 @@ const Allergies: React.FC<Props> = ({ dragHandleProps }) => {
                       color="text.primary"
                       fontWeight="bold"
                       sx={{
-                        color: colors.textColor,
                         mb: 1,
                         pr: 8,
                         textTransform: 'capitalize'
@@ -186,8 +155,6 @@ const Allergies: React.FC<Props> = ({ dragHandleProps }) => {
                             right: 15,
                             fontSize: '0.75rem',
                             borderRadius: '15px',
-                            bgcolor: colors.chipColor,
-                            color: 'white',
                             fontWeight: 'bold'
                           }}
                         />

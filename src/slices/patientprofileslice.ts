@@ -4,6 +4,7 @@ import apiServicesV2 from '@/services/requestHandler';
 import SnackbarUtils from '../content/snackbar';
 import { setToken } from '@/utils/functions';
 import Router from 'next/router';
+import { takePostLoginRedirect } from '@/utils/postLoginRedirect';
 
 const initialState = {
   PatientByEmailData: null,
@@ -347,7 +348,9 @@ export const GetToken: any = createAsyncThunk(
         }
 
         if (result?.access_token) {
-          Router.push('/patientportal/dashboard');
+          // Back to the page that sent the patient to sign in (e.g. a practice's intake link),
+          // else the dashboard.
+          Router.push(takePostLoginRedirect() ?? '/patientportal/dashboard');
           return result;
         }
         return result;
@@ -529,35 +532,10 @@ export const uploadAndSaveConsentFormDocument: any = createAsyncThunk(
       // Continue with upload even if type lookup fails
     }
 
-    // Skip upload if a document with the same title already exists for this patient
-    // (prevents duplicate when the backend's SubmitConsentForm also creates a document)
-    if (consentFormTypeId !== null) {
-      try {
-        const existingRes = await apiServicesV2.getAllSelectedDocuments(
-          {
-            patientId: Number(patientId),
-            practiceId: Number(practiceId),
-            documentTypeId: consentFormTypeId,
-            fromDate: '2000-01-01',
-            toDate: new Date(Date.now() + 86400000).toISOString().split('T')[0]
-          },
-          'ApiVersion2Req'
-        );
-        if (existingRes?.status === 200 || existingRes?.status === 201) {
-          const existingDocs: any[] = existingRes?.data?.result ?? [];
-          const alreadyExists = existingDocs.some(
-            (doc: any) =>
-              doc.documentName === title || doc.displayName === title
-          );
-          if (alreadyExists) {
-            return { success: true };
-          }
-        }
-      } catch {
-        // Continue with upload if the existence check fails
-      }
-    }
-
+    // Every signing files its own PDF. This used to be skipped when the patient already had a consent
+    // document with the same title, on the assumption that SubmitConsentForm files one too - it doesn't
+    // (it only writes dbo.SignedConsentForms), so a form signed again (re-assigned, renewed, another
+    // visit) never got a document.
     const formData = new FormData();
     formData.append('files', documentFile);
 
