@@ -212,8 +212,11 @@ export function WizardBody({
       .replace(/[\\/:*?"<>|]/g, '-')
       .replace(/\s+/g, '_')}.pdf`;
     const file = new File([blob], fileName, { type: 'application/pdf' });
-    await consentStep.fileDocument(file, signedAtNow());
-    await consentStep.saveSignedCopy?.(copy.html, copy.signature, copy.signedBy);
+    // Independent calls: filed to the documents and (portal sign-in) kept as the signed copy, together.
+    await Promise.all([
+      consentStep.fileDocument(file, signedAtNow()),
+      consentStep.saveSignedCopy?.(copy.html, copy.signature, copy.signedBy)
+    ]);
   }
 
   /**

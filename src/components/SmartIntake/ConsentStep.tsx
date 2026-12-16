@@ -1,4 +1,4 @@
-import { useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -24,6 +24,7 @@ import { GetConsentFormContent } from '@/slices/patientprofileslice';
 import { ConsentBody, consentTexts } from './ConsentBody';
 import { consentTagNames, mergeTagValues, planConsentBlanks, type ConsentPrefill } from './consentRules';
 import { SignaturePad } from './SignaturePad';
+import { preloadConsentPdf } from './consentPdf';
 import type { IntakeConsent } from './types';
 
 type Row = Record<string, unknown>;
@@ -364,6 +365,21 @@ export function ConsentStep({
   const plan = useMemo(() => (body ? planConsentBlanks(consentTexts(body), prefill) : undefined), [body, prefill]);
   const tags = useMemo(() => mergeTagValues(prefill), [prefill]);
   const hasText = !!body;
+
+  // "Sign Again" on the form's signature line: a stable handler, so the form below isn't rebuilt on every render.
+  const openDialogRef = useRef<() => void>(() => undefined);
+  const resign = useCallback(() => openDialogRef.current(), []);
+  // The form, built once per text / tag values / signature - not again on every keystroke in the signature dialog or
+  // every stroke on its pad (a long form is hundreds of elements; rebuilding it made typing and signing lag).
+  const formBody = useMemo(
+    () => (body && plan ? <ConsentBody body={body} fill={{ plan, signature, signedBy, witness, tags, onResign: resign }} /> : null),
+    [body, plan, signature, signedBy, witness, tags, resign]
+  );
+
+  // jsPDF and the logo, loaded while the patient reads - the first Save & Next doesn't wait for them.
+  useEffect(() => {
+    preloadConsentPdf();
+  }, []);
   const onSignatureLine = !!plan?.hasSignatureLine;
   const needsName = !signerName.trim();
   // The form has a witness's signature line ("Witness Signature:"): the witness signs after the patient.
@@ -391,6 +407,7 @@ export function ConsentStep({
     setPadKey((k) => k + 1);
     setOpen(true);
   }
+  openDialogRef.current = openDialog;
 
   useImperativeHandle(controls, () => ({
     signedCopy() {
@@ -484,7 +501,7 @@ export function ConsentStep({
             onInput={() => (changed.current = true)}
             onChange={() => (changed.current = true)}
           >
-            {plan && <ConsentBody body={body} fill={{ plan, signature, signedBy, witness, tags, onResign: openDialog }} />}
+            {formBody}
           </div>
           {signature && !onSignatureLine && (
             <Box sx={{ mt: 3, pt: 1.5, borderTop: 1, borderColor: 'divider' }}>

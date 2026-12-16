@@ -36,13 +36,15 @@ export function SignaturePad({ onSignature, label = 'Signature Pad' }: { onSigna
     return c;
   }
 
-  /** Where the pointer is, in the canvas's own pixels. */
-  function pos(e: React.PointerEvent<HTMLCanvasElement>) {
-    const canvas = e.currentTarget;
-    const rect = canvas.getBoundingClientRect();
+  // The stroke being drawn: the pad's on-screen box (measured once when it starts - not on every move, which forced a
+  // layout each time), its context, and the last point drawn to.
+  const strokeRef = useRef<{ rect: DOMRect; c: CanvasRenderingContext2D; last: { x: number; y: number } } | null>(null);
+
+  /** Where a point is, in the canvas's own pixels. */
+  function pos(canvas: HTMLCanvasElement, rect: DOMRect, clientX: number, clientY: number) {
     return {
-      x: ((e.clientX - rect.left) * canvas.width) / (rect.width || 1),
-      y: ((e.clientY - rect.top) * canvas.height) / (rect.height || 1)
+      x: ((clientX - rect.left) * canvas.width) / (rect.width || 1),
+      y: ((clientY - rect.top) * canvas.height) / (rect.height || 1)
     };
   }
 
@@ -55,17 +57,26 @@ export function SignaturePad({ onSignature, label = 'Signature Pad' }: { onSigna
     drawingRef.current = e.pointerId;
     // Keep getting this stroke's moves even if the finger slides off the pad.
     e.currentTarget.setPointerCapture?.(e.pointerId);
-    const p = pos(e);
-    c.beginPath();
-    c.moveTo(p.x, p.y);
+    const rect = e.currentTarget.getBoundingClientRect();
+    strokeRef.current = { rect, c, last: pos(e.currentTarget, rect, e.clientX, e.clientY) };
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (drawingRef.current !== e.pointerId) return;
-    const c = canvasRef.current?.getContext('2d');
-    if (!c) return;
-    const p = pos(e);
-    c.lineTo(p.x, p.y);
+    const stroke = strokeRef.current;
+    if (drawingRef.current !== e.pointerId || !stroke) return;
+    const canvas = e.currentTarget;
+    // Every point the browser saw since the last event (a fast stroke stays smooth), each drawn as one short segment -
+    // not the whole stroke again from its start on every move, which slowed down as the stroke got longer.
+    const native = e.nativeEvent as PointerEvent;
+    const points = native.getCoalescedEvents?.().length ? native.getCoalescedEvents() : [native];
+    const { c, rect } = stroke;
+    c.beginPath();
+    c.moveTo(stroke.last.x, stroke.last.y);
+    for (const pt of points) {
+      const p = pos(canvas, rect, pt.clientX, pt.clientY);
+      c.lineTo(p.x, p.y);
+      stroke.last = p;
+    }
     c.stroke();
     drewRef.current = true;
   }
@@ -73,6 +84,7 @@ export function SignaturePad({ onSignature, label = 'Signature Pad' }: { onSigna
   function stopDrawing(e: React.PointerEvent<HTMLCanvasElement>) {
     if (drawingRef.current !== e.pointerId) return;
     drawingRef.current = null;
+    strokeRef.current = null;
     // A tap with no movement leaves nothing; a stroke reports the drawing so far.
     if (drewRef.current && canvasRef.current) onSignature(canvasRef.current.toDataURL('image/png'));
   }

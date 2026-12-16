@@ -35,6 +35,11 @@ const gapText = (space: string): string => {
 
 // ── loadImageAsPngDataUrl — rasterizes an image (incl. SVG) via canvas so it
 // can be embedded with jsPDF's addImage, which does not accept SVG directly.
+// Encoded as JPEG on white (the page is white): jsPDF 1.x embeds a JPEG as it is, while a PNG is decoded and
+// recompressed in JavaScript - seconds for a signature canvas or a phone photo, and the form may be drawn up to
+// four times (the fit-to-fewer-pages passes). At most MAX_IMAGE_PX on its longer side (a signature is drawn at most
+// 60 mm wide: ~250 dpi). `width` / `height` stay the image's own size, which sizes it on the page.
+const MAX_IMAGE_PX = 600;
 const loadImageAsPngDataUrl = (
   src: string
 ): Promise<{ dataUrl: string; width: number; height: number } | null> =>
@@ -47,17 +52,25 @@ const loadImageAsPngDataUrl = (
     img.onload = () => {
       const width = img.naturalWidth || img.width;
       const height = img.naturalHeight || img.height;
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx || !width || !height) {
+      if (!width || !height) {
         resolve(null);
         return;
       }
-      ctx.drawImage(img, 0, 0, width, height);
+      // An SVG (the logo) is drawn sharper than its tiny own size; anything large is scaled down.
+      const scale = Math.min(MAX_IMAGE_PX / Math.max(width, height), 4);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
       try {
-        resolve({ dataUrl: canvas.toDataURL('image/png'), width, height });
+        resolve({ dataUrl: canvas.toDataURL('image/jpeg', 0.92), width, height });
       } catch {
         resolve(null);
       }
@@ -65,6 +78,21 @@ const loadImageAsPngDataUrl = (
     img.onerror = () => resolve(null);
     img.src = src;
   });
+
+/** Each image rasterized once per document, not again on every fit-to-fewer-pages pass. The logo is kept for the session. */
+const logoCache: { promise?: ReturnType<typeof loadImageAsPngDataUrl> } = {};
+function loadLogo() {
+  if (typeof window === 'undefined') return Promise.resolve(null);
+  logoCache.promise ??= loadImageAsPngDataUrl(`${window.location.origin}/statics/Logo_PP.svg`);
+  return logoCache.promise;
+}
+
+/** Loads jsPDF and the logo ahead of the first Save & Next on a consent, so filing doesn't wait for them. */
+export function preloadConsentPdf(): void {
+  if (typeof window === 'undefined') return;
+  import('jspdf').catch(() => undefined);
+  loadLogo();
+}
 
 const cleanHTMLForExport = (html: string, formTitle: string): string =>
   html
@@ -157,12 +185,13 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     hour12: true
   });
 
-  const logo =
-    typeof window !== 'undefined'
-      ? await loadImageAsPngDataUrl(
-          `${window.location.origin}/statics/Logo_PP.svg`
-        )
-      : null;
+  const logo = await loadLogo();
+  const imageCache = new Map<string, ReturnType<typeof loadImageAsPngDataUrl>>();
+  const loadImage = (src: string) => {
+    let p = imageCache.get(src);
+    if (!p) imageCache.set(src, (p = loadImageAsPngDataUrl(src)));
+    return p;
+  };
 
   // ── Header / Footer ───────────────────────────────────────────────────
   const drawHeader = (pageNum: number, totalPages: number) => {
@@ -184,11 +213,12 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
       const logoW = logoH * (logo.width / logo.height);
       pdf.addImage(
         logo.dataUrl,
-        'PNG',
+        'JPEG',
         pageW - margin - logoW,
         margin + (headerH - logoH) / 2 - 1,
         logoW,
-        logoH
+        logoH,
+        'consent-logo'
       );
     } else {
       pdf.text(`Page ${pageNum} of ${totalPages}`, pageW - margin, margin + 7, {
@@ -410,7 +440,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     for (const c of p.chunks) {
       const f = c.field;
       if (f?.type !== 'signature' || !f.src) continue;
-      const img = await loadImageAsPngDataUrl(f.src);
+      const img = await loadImage(f.src);
       if (!img || img.width <= 0 || img.height <= 0) {
         f.src = undefined;
         continue;
@@ -469,7 +499,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         const MAX_W = 60;
         const MAX_H = 20;
         const GAP = 2;
-        const img = await loadImageAsPngDataUrl(p.imageDataUrl);
+        const img = await loadImage(p.imageDataUrl);
         let drawW = MAX_W;
         let drawH = 18;
         if (img && img.width > 0 && img.height > 0) {
@@ -483,7 +513,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           y = contentTop + 4;
         }
         try {
-          pdf.addImage(img?.dataUrl ?? p.imageDataUrl, 'PNG', margin, y + GAP, drawW, drawH);
+          pdf.addImage(img?.dataUrl ?? p.imageDataUrl, img ? 'JPEG' : 'PNG', margin, y + GAP, drawW, drawH);
           y += GAP + drawH + 4;
         } catch {
           y += 4;
@@ -755,7 +785,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
               const f = w.field;
               if (f.src && f.w && f.h) {
                 try {
-                  pdf.addImage(f.src, 'PNG', xCursor + 1, y - textMid - (f.h * k) / 2, f.w * k, f.h * k);
+                  pdf.addImage(f.src, 'JPEG', xCursor + 1, y - textMid - (f.h * k) / 2, f.w * k, f.h * k);
                 } catch {
                   /* an unreadable image is left out; the rest of the line is drawn */
                 }
