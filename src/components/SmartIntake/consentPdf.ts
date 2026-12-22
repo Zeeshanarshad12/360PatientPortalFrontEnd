@@ -143,6 +143,9 @@ interface PdfParagraph {
   isHeading: boolean;
   isImage?: boolean;
   imageDataUrl?: string;
+  /** A picture of the form itself (a letterhead header, an address footer — <img data-consent-image>): its width on the form
+   * ("100%", "50%", "300px"), drawn that wide on the page. Unset: a small picture (a signature). */
+  imageWidth?: string;
   /** A blank line of the form: drawn as a gap. */
   isSpacer?: boolean;
 }
@@ -370,7 +373,10 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           align: elAlign,
           isHeading: false,
           isImage: true,
-          imageDataUrl: src
+          imageDataUrl: src,
+          imageWidth: el.hasAttribute('data-consent-image')
+            ? /(?:^|;)\s*width:\s*([\d.]+(?:%|px))/i.exec(el.getAttribute('style') ?? '')?.[1] ?? '100%'
+            : undefined
         });
       }
       return { chunks: [], fontSize: fSize, align: elAlign, isHeading: false };
@@ -502,7 +508,24 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         const img = await loadImage(p.imageDataUrl);
         let drawW = MAX_W;
         let drawH = 18;
-        if (img && img.width > 0 && img.height > 0) {
+        let x = margin;
+        if (p.imageWidth && img && img.width > 0 && img.height > 0) {
+          // A letterhead / footer picture of the form: as wide on the page as on the form (its share of the text's width, or
+          // its own size), no taller than a page, placed as the form aligns it.
+          const pxToMm = 25.4 / 96;
+          const ratio = img.width / img.height;
+          const share = p.imageWidth.endsWith('%') ? Math.min(1, parseFloat(p.imageWidth) / 100) : NaN;
+          drawW = Number.isFinite(share) && share > 0
+            ? usableW * share
+            : Math.min(usableW, (parseFloat(p.imageWidth) || img.width) * pxToMm);
+          drawH = drawW / ratio;
+          const maxH = (contentBottom - contentTop) * 0.6;
+          if (drawH > maxH) {
+            drawH = maxH;
+            drawW = drawH * ratio;
+          }
+          x = p.align === 'center' ? margin + (usableW - drawW) / 2 : p.align === 'right' ? margin + usableW - drawW : margin;
+        } else if (img && img.width > 0 && img.height > 0) {
           const pxToMm = 25.4 / 96;
           const ratio = img.width / img.height;
           drawW = Math.min(MAX_W, MAX_H * ratio, img.width * pxToMm);
@@ -513,7 +536,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           y = contentTop + 4;
         }
         try {
-          pdf.addImage(img?.dataUrl ?? p.imageDataUrl, img ? 'JPEG' : 'PNG', margin, y + GAP, drawW, drawH);
+          pdf.addImage(img?.dataUrl ?? p.imageDataUrl, img ? 'JPEG' : 'PNG', x, y + GAP, drawW, drawH);
           y += GAP + drawH + 4;
         } catch {
           y += 4;

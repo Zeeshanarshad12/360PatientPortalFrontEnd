@@ -16,9 +16,38 @@ type DraftBlock = {
   type: string;
   inlineStyleRanges?: DraftStyleRange[];
   entityRanges?: { offset: number; length: number; key: number | string }[];
-  data?: { textAlign?: string; 'text-align'?: string };
+  data?: { textAlign?: string; 'text-align'?: string; [key: string]: unknown };
 };
 type DraftEntity = { type?: string; data?: Record<string, unknown> };
+
+/** An image the EMR's form editor placed in its own block (an "atomic" block whose entity is an IMAGE: e.g. a letterhead
+ * header or an address footer). Same rules as Summit Connect (lib/rules/consent-content.ts consentImageOf). */
+type ConsentImage = { src: string; alt: string; width: string; align: 'left' | 'center' | 'right' };
+
+/** Only pictures the form itself carries: an inline data: image (what the EMR editor stores) or an https address. Anything
+ * else (javascript:, data:text/html ...) is dropped. */
+function safeImageSrc(src: unknown): string | null {
+  if (typeof src !== 'string') return null;
+  const s = src.trim();
+  if (/^data:image\/(png|jpe?g|gif|webp|bmp);base64,[a-z0-9+/=\s]+$/i.test(s)) return s;
+  if (/^https:\/\/[^\s"'<>]+$/i.test(s)) return s;
+  return null;
+}
+
+/** The image of an "atomic" block, or null when it isn't one (or its source isn't allowed). */
+function consentImageOf(block: DraftBlock, entityMap: Record<string, DraftEntity>): ConsentImage | null {
+  if (block.type !== 'atomic') return null;
+  const key = block.entityRanges?.[0]?.key;
+  const entity = key == null ? undefined : entityMap[String(key)];
+  if (!entity || !/^image$/i.test(entity.type ?? '')) return null;
+  const src = safeImageSrc(entity.data?.src);
+  if (!src) return null;
+  const w = String(entity.data?.width ?? '');
+  const width = /^\d+(\.\d+)?(%|px)?$/.test(w) ? (/^\d+(\.\d+)?$/.test(w) ? `${w}px` : w) : '100%';
+  const rawAlign = String(entity.data?.alignment ?? block.data?.textAlign ?? block.data?.['text-align'] ?? 'center').toLowerCase();
+  const align = rawAlign === 'left' || rawAlign === 'right' ? rawAlign : 'center';
+  return { src, alt: typeof entity.data?.alt === 'string' ? entity.data.alt : '', width, align };
+}
 
 /** A tick box the EMR's consent editor places (a Checkbox / RadioButton entity): its label is the field's name, else the
  * text it covers. Radio buttons of one group are one choice. */
@@ -125,7 +154,6 @@ type At = { block: number; offset: number; fill: ConsentFill };
  * the witness's on the witness's line. */
 function SignatureMark({ fill, witness }: { fill: ConsentFill; witness?: boolean }) {
   const signature = witness ? fill.witness?.signature : fill.signature;
-  const caption = witness ? (fill.witness?.name ? `Witness: ${fill.witness.name}` : null) : fill.signedBy ? `Signed By: ${fill.signedBy}` : null;
   // data-signature-line / data-witness-line: where the signed copy puts each signature (ConsentStep signedFormHtml).
   const lineAttr = witness ? { 'data-witness-line': '' } : { 'data-signature-line': '' };
   if (!signature)
@@ -138,16 +166,17 @@ function SignatureMark({ fill, witness }: { fill: ConsentFill; witness?: boolean
         &nbsp;
       </span>
     );
+  // The signature sits on its line of text, in place of the blank (the line's "DATE: …" stays beside it); "Signed By" /
+  // "Witness" goes on the line under it (ConsentBody), as in the signed copy's PDF.
   const mark = (
     <>
       {/* eslint-disable-next-line @next/next/no-img-element -- a data URL, not an optimizable asset */}
-      <img src={signature} alt={witness ? 'Witness Signature' : 'Signature'} style={{ display: 'block', height: 64, width: 'auto', maxWidth: 'min(250px, 100%)' }} />
-      {caption && <span style={{ display: 'block', marginTop: 4, fontSize: '0.8125rem', fontWeight: 700 }}>{caption}</span>}
+      <img src={signature} alt={witness ? 'Witness Signature' : 'Signature'} style={{ display: 'block', height: 48, width: 'auto', maxWidth: 'min(240px, 100%)' }} />
     </>
   );
   if (!fill.onResign)
     return (
-      <span {...lineAttr} style={{ display: 'block', margin: '4px 0' }}>
+      <span {...lineAttr} style={{ display: 'inline-block', minWidth: 240, verticalAlign: 'bottom' }}>
         {mark}
       </span>
     );
@@ -158,7 +187,7 @@ function SignatureMark({ fill, witness }: { fill: ConsentFill; witness?: boolean
       onClick={fill.onResign}
       aria-label="Signature - Tap To Sign Again"
       title="Tap To Sign Again"
-      style={{ display: 'block', margin: '4px 0', padding: 4, border: 0, borderRadius: 6, background: 'transparent', textAlign: 'left', cursor: 'pointer', color: 'inherit' }}
+      style={{ display: 'inline-block', minWidth: 240, verticalAlign: 'bottom', margin: 0, padding: '0 4px', border: 0, borderRadius: 6, background: 'transparent', textAlign: 'left', cursor: 'pointer', color: 'inherit' }}
     >
       {mark}
     </button>
@@ -265,6 +294,19 @@ const HEADING_STYLE: Record<string, CSSProperties> = {
   'header-six': { fontSize: '0.875rem' }
 };
 
+/** The captions under a block's signature lines once signed — "Signed By: …" for the patient's, "Witness: …" for the
+ * witness's. data-signature-caption: the signed copy writes its own (signedFormHtml), so it drops these. */
+function signatureCaptions(fill: ConsentFill | undefined, blockIndex: number): string[] {
+  if (!fill) return [];
+  const captions: string[] = [];
+  fill.plan.blanks.forEach((blank, key) => {
+    if (!key.startsWith(`${blockIndex}:`)) return;
+    if (blank.kind === 'signature' && fill.signature && fill.signedBy) captions.push(`Signed By: ${fill.signedBy}`);
+    if (blank.kind === 'witness' && fill.witness?.signature && fill.witness.name) captions.push(`Witness: ${fill.witness.name}`);
+  });
+  return captions;
+}
+
 export function ConsentBody({ body, fill }: { body: string; fill?: ConsentFill }) {
   const draft = parseDraftContent(body);
   const blocks = draft?.blocks;
@@ -310,6 +352,27 @@ export function ConsentBody({ body, fill }: { body: string; fill?: ConsentFill }
     }
     flush();
 
+    // An image the EMR's editor placed in its own block (a letterhead header, an address footer), as the EMR shows it. The
+    // signed copy's PDF (consentPdf.ts) draws an <img> as an image of its own.
+    const image = consentImageOf(block, draft.entityMap);
+    if (image) {
+      out.push(
+        <div key={key} style={{ marginBottom: 8, textAlign: image.align, backgroundColor: '#fff', borderRadius: 2 }}>
+          {/* At most about a printed page wide (never stretched), on a white band across the form so a letterhead spans it as on paper;
+              data-consent-image: the signed copy's
+              PDF draws it across the page, not as a small picture. */}
+          {/* eslint-disable-next-line @next/next/no-img-element -- the form's own inline picture (data: / https), not an app asset */}
+          <img
+            src={image.src}
+            alt={image.alt}
+            data-consent-image=""
+            style={{ width: image.width, maxWidth: 'min(100%, 640px)', height: 'auto', display: 'inline-block' }}
+          />
+        </div>
+      );
+      return;
+    }
+
     // data-spacer / data-block: what the block is, for the signed copy's PDF (consentPdf.ts) - a blank line keeps its gap, a
     // heading its size. The "font-semibold" class marks a heading for the signed copy, which makes it bold (signedFormHtml).
     if (!block.text.trim()) {
@@ -333,6 +396,13 @@ export function ConsentBody({ body, fill }: { body: string; fill?: ConsentFill }
         </p>
       );
     }
+    signatureCaptions(fill, i).forEach((caption, c) =>
+      out.push(
+        <p key={`${key}-sig${c}`} data-signature-caption="" style={{ margin: '0 0 8px', fontSize: '0.8125rem', fontWeight: 700 }}>
+          {caption}
+        </p>
+      )
+    );
   });
   flush();
 

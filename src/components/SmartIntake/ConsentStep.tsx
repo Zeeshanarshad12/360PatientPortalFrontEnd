@@ -175,6 +175,8 @@ function toBody(raw: unknown): string {
 function signedFormHtml(content: HTMLElement | null, signature: string, signedBy?: string, witness?: Witness | null): string {
   if (!content) return '';
   const copy = content.cloneNode(true) as HTMLElement;
+  // The form's own "Signed By" / "Witness" lines: the copy writes its own with each signature (below).
+  copy.querySelectorAll('[data-signature-caption]').forEach((el) => el.remove());
   const live = content.querySelectorAll('input');
   copy.querySelectorAll('input').forEach((input, i) => {
     // A tick box stays a tick box: the PDF draws it as a box, ticked or empty (a radio button as a circle, filled or not). A
@@ -260,6 +262,15 @@ export type ConsentControls = {
 /** A witness's signature (data URL) and name, on a form with a witness's signature line. */
 export type Witness = { signature: string; name: string };
 
+/** What the patient filled in on a consent form - each field in order, a blank's text or whether a tick box is ticked - and
+ * whether that changed since its signed copy was last filed. Kept by the wizard: the step is built afresh each time it's
+ * opened, so without it a form left for another step and come back to would show (and file) its fields empty again. */
+export type ConsentAnswers = { values: (string | boolean)[]; changed: boolean };
+
+function formFields(content: HTMLElement | null): HTMLInputElement[] {
+  return content ? Array.from(content.querySelectorAll('input')) : [];
+}
+
 /**
  * One consent form the visit type requires, filled in and signed as on Summit Connect's Tablet View (DQ_Patient_Access_Console
  * components/patient-wizard/consent-step.tsx): the form's blanks come pre-filled (InputTextField empty, Input<Tag> from the
@@ -279,7 +290,9 @@ export function ConsentStep({
   signedBy,
   witness = null,
   onSign,
-  controls
+  controls,
+  answers,
+  onAnswers
 }: {
   consent: IntakeConsent;
   patientId: string;
@@ -299,6 +312,10 @@ export function ConsentStep({
   onSign: (signature: string, signedBy: string, witness: Witness | null) => Promise<void>;
   /** The wizard files the signed copy on Save & Next through these. */
   controls: React.Ref<ConsentControls>;
+  /** The form as last filled in on this step (kept by the wizard), put back when the step is opened again. */
+  answers?: ConsentAnswers;
+  /** Told what's filled in whenever a field changes (and when the signed copy is filed), for `answers`. */
+  onAnswers?: (answers: ConsentAnswers) => void;
 }) {
   const dispatch = useDispatch();
   const [body, setBody] = useState<string | null>(null);
@@ -376,6 +393,30 @@ export function ConsentStep({
     [body, plan, signature, signedBy, witness, tags, resign]
   );
 
+  // The fields as the patient left them on this step, put back once the form is on screen (it opens with its blanks
+  // pre-filled otherwise).
+  const restored = useRef(false);
+  useEffect(() => {
+    if (restored.current || !answers || !formBody) return;
+    const fields = formFields(contentRef.current);
+    if (!fields.length) return;
+    restored.current = true;
+    if (fields.length !== answers.values.length) return;
+    fields.forEach((field, i) => {
+      const v = answers.values[i];
+      if (typeof v === 'boolean') field.checked = v;
+      else field.value = v;
+    });
+    changed.current = answers.changed;
+  }, [answers, formBody]);
+  /** A field typed in or a box ticked (or the copy filed): what's filled in, for the wizard to keep. */
+  function remember() {
+    onAnswers?.({
+      values: formFields(contentRef.current).map((f) => (f.type === 'checkbox' || f.type === 'radio' ? f.checked : f.value)),
+      changed: changed.current
+    });
+  }
+
   // jsPDF and the logo, loaded while the patient reads - the first Save & Next doesn't wait for them.
   useEffect(() => {
     preloadConsentPdf();
@@ -429,6 +470,7 @@ export function ConsentStep({
     },
     markFiled() {
       changed.current = false;
+      remember();
     }
   }));
 
@@ -448,6 +490,7 @@ export function ConsentStep({
       const signedWitness = needsWitness && witnessDrawn ? { signature: witnessDrawn, name: witnessName.trim() } : null;
       await onSign(chosen, name, signedWitness);
       changed.current = true;
+      remember();
       // Read before the form re-renders signed: the typed values and the still-empty signature lines. Not filed now - Save &
       // Next files it, with the form as it is then; a Save & Next waiting on this signature goes on with it.
       const html = signedFormHtml(contentRef.current, chosen, name, signedWitness);
@@ -498,8 +541,14 @@ export function ConsentStep({
           <div
             ref={contentRef}
             // A field typed in or a box ticked - Save & Next files the signed copy again with it.
-            onInput={() => (changed.current = true)}
-            onChange={() => (changed.current = true)}
+            onInput={() => {
+              changed.current = true;
+              remember();
+            }}
+            onChange={() => {
+              changed.current = true;
+              remember();
+            }}
           >
             {formBody}
           </div>

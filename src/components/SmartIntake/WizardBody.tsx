@@ -22,6 +22,7 @@ import {
 import { MedicationStep } from './MedicationStep';
 import {
   ConsentStep,
+  type ConsentAnswers,
   type ConsentControls,
   type SignedCopy,
   type Witness
@@ -104,6 +105,11 @@ export function WizardBody({
   const [witnesses, setWitnesses] = useState<Record<number, Witness | null>>(
     {}
   );
+  // Each consent step's fields as the patient filled them in, so going back to the form doesn't
+  // find it (or file it) empty.
+  const [consentAnswers, setConsentAnswers] = useState<
+    Record<number, ConsentAnswers>
+  >({});
   // Why the consent on screen couldn't be filed (the patient stays on it; Save & Next tries again).
   const [consentError, setConsentError] = useState<string | null>(null);
   // The consent step on screen - Save & Next files its signed copy (asking for the signature first if needed).
@@ -116,23 +122,46 @@ export function WizardBody({
   const [unreviewed, setUnreviewed] = useState<number[] | null>(null);
 
   // Each new page (step, or the finish screen) starts at its top with its heading focused,
-  // instead of wherever the last one was left scrolled.
+  // instead of wherever the last one was left scrolled. Done again a moment later too: the new
+  // step's content settles after it first shows (a consent's text and pictures loading) and a
+  // closing dialog hands focus back to Save & Next, either of which would leave the page scrolled
+  // part way down - unless the patient has started scrolling it themselves.
   const topRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     setConsentError(null);
     const top = topRef.current;
     if (!top) return;
-    for (let el = top.parentElement; el; el = el.parentElement) {
-      if (
-        el.scrollHeight > el.clientHeight &&
-        /(auto|scroll)/.test(getComputedStyle(el).overflowY)
-      )
-        el.scrollTop = 0;
-    }
-    window.scrollTo(0, 0);
+    const toTop = () => {
+      for (let el = top.parentElement; el; el = el.parentElement) {
+        if (/(auto|scroll)/.test(getComputedStyle(el).overflowY))
+          el.scrollTop = 0;
+      }
+      window.scrollTo(0, 0);
+    };
+    toTop();
     top
       .querySelector<HTMLElement>('[data-step-heading]')
       ?.focus({ preventScroll: true });
+    let userScrolled = false;
+    const onUser = () => {
+      userScrolled = true;
+    };
+    const events = ['wheel', 'touchstart', 'keydown', 'pointerdown'] as const;
+    events.forEach((e) =>
+      window.addEventListener(e, onUser, { capture: true, passive: true })
+    );
+    const again = () => {
+      if (!userScrolled) toTop();
+    };
+    const frame = requestAnimationFrame(again);
+    const timers = [200, 450].map((ms) => window.setTimeout(again, ms));
+    return () => {
+      cancelAnimationFrame(frame);
+      timers.forEach((t) => window.clearTimeout(t));
+      events.forEach((e) =>
+        window.removeEventListener(e, onUser, { capture: true })
+      );
+    };
   }, [current, finished]);
 
   /** On Finish: every other step must have been saved (a consent: signed and filed) or skipped. Lists the ones that weren't
@@ -392,6 +421,11 @@ export function WizardBody({
               signedBy={signedBy[current] ?? null}
               witness={witnesses[current] ?? null}
               controls={consentControls}
+              answers={consentAnswers[current]}
+              onAnswers={(answers) => {
+                const at = current;
+                setConsentAnswers((prev) => ({ ...prev, [at]: answers }));
+              }}
               onSign={async (signature, name, witness) => {
                 const at = current;
                 // Recorded for this visit first; until it is, the form stays unsigned.
