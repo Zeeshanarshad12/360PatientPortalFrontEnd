@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from 'react';
+import { Fragment, type CSSProperties, type ReactNode } from 'react';
 import { blankKey, fillMergeTags, type ConsentBlankPlan } from './consentRules';
 
 /**
@@ -51,7 +51,11 @@ function consentImageOf(block: DraftBlock, entityMap: Record<string, DraftEntity
 
 /** A tick box the EMR's consent editor places (a Checkbox / RadioButton entity): its label is the field's name, else the
  * text it covers. Radio buttons of one group are one choice. */
-type CheckField = { type: 'checkbox' | 'radio'; label: string; group: string };
+type CheckField =
+  | { type: 'checkbox' | 'radio'; label: string; group: string }
+  /** A picture inside a line of text (an IMAGE entity on a text block, not an "atomic" block of its own): a letterhead logo in a
+   * column beside the practice's name. */
+  | { type: 'image'; image: ConsentImage };
 
 function parseDraftContent(body: string): { blocks: DraftBlock[]; entityMap: Record<string, DraftEntity> } | null {
   const trimmed = body.trim();
@@ -72,17 +76,20 @@ function checkFieldsOf(block: DraftBlock, entityMap: Record<string, DraftEntity>
   let fields: (CheckField | undefined)[] | null = null;
   for (const r of block.entityRanges ?? []) {
     const entity = entityMap[String(r.key)];
-    if (entity?.type !== 'Checkbox' && entity?.type !== 'RadioButton') continue;
-    const isCheckbox = entity.type === 'Checkbox';
-    const data = (entity.data?.[isCheckbox ? 'checkbox' : 'radioButton'] ?? {}) as Record<string, unknown>;
     // Offsets are UTF-16 units; the walk is by code point - convert.
     const start = Array.from(text.slice(0, r.offset)).length;
     const covered = text.slice(r.offset, r.offset + r.length);
-    const field: CheckField = {
-      type: isCheckbox ? 'checkbox' : 'radio',
-      label: String(data.name ?? covered).trim(),
-      group: String(data.groupName ?? '')
-    };
+    let field: CheckField;
+    if (/^image$/i.test(entity?.type ?? '')) {
+      const image = consentImageOf({ type: 'atomic', text: '', entityRanges: [r], data: block.data }, entityMap);
+      if (!image) continue;
+      field = { type: 'image', image };
+    } else {
+      if (entity?.type !== 'Checkbox' && entity?.type !== 'RadioButton') continue;
+      const isCheckbox = entity.type === 'Checkbox';
+      const data = (entity.data?.[isCheckbox ? 'checkbox' : 'radioButton'] ?? {}) as Record<string, unknown>;
+      field = { type: isCheckbox ? 'checkbox' : 'radio', label: String(data.name ?? covered).trim(), group: String(data.groupName ?? '') };
+    }
     fields ??= [];
     for (let i = start; i < start + Array.from(covered).length; i++) fields[i] = field;
   }
@@ -125,6 +132,19 @@ const STYLE_CSS: Record<string, CSSProperties> = {
   UNDERLINE: { textDecoration: 'underline' },
   STRIKETHROUGH: { textDecoration: 'line-through' }
 };
+
+/** An inline style's CSS: the ones above, or "fontsize-<points>" (a letterhead's large name, its small print) as that many
+ * points - the signed copy's PDF (consentPdf.ts) reads the same size off the span. */
+function styleCss(style: string): CSSProperties | undefined {
+  const size = /^fontsize-(\d{1,2}(?:\.\d)?)$/i.exec(style);
+  return size ? { fontSize: `${size[1]}pt` } : STYLE_CSS[style];
+}
+
+/** A block's text with its soft line breaks ("\n" - one Draft.js block on several lines: an address) as <br>s. */
+function lineBreaks(text: string, keyPrefix: string): ReactNode {
+  if (!text.includes('\n')) return text;
+  return text.split('\n').flatMap((line, i) => (i ? [<br key={`${keyPrefix}-br${i}`} />, line] : [line]));
+}
 
 /** A fill-in blank: the EMR's consent editor's literal word "InputTextField" (empty) or an Input<Tag> word ("InputPatientName" -
  * pre-filled with the tag's value, consentRules.ts planConsentBlanks), a line typed as underscores ("1. ______"), or a tick box
@@ -200,14 +220,14 @@ function SignatureMark({ fill, witness }: { fill: ConsentFill; witness?: boolean
 function withBlanks(text: string, keyPrefix: string, at?: At): ReactNode {
   // Merge tags are filled in the text shown only: blank offsets are positions in the stored text.
   const tags = at?.fill.tags;
-  const shown = (part: string) => (tags ? fillMergeTags(part, tags) : part);
+  const shown = (part: string, i = 0) => lineBreaks(tags ? fillMergeTags(part, tags) : part, `${keyPrefix}-${i}`);
   if (!BLANK_RE.test(text)) return shown(text);
   let offset = at?.offset ?? 0;
   // split with a capture group: even indexes are text, odd ones the blank markers.
   return text.split(BLANK_RE).map((part, i) => {
     const start = offset;
     offset += part.length;
-    if (i % 2 === 0) return shown(part);
+    if (i % 2 === 0) return <Fragment key={`${keyPrefix}-t${i}`}>{shown(part, i)}</Fragment>;
     if (TICK_CHAR.test(part)) return <TickBox key={`${keyPrefix}-f${i}`} type="checkbox" checked={part !== '☐'} />;
     const planned = at?.fill.plan.blanks.get(blankKey(at.block, start));
     if (at && planned?.kind === 'signature') return <SignatureMark key={`${keyPrefix}-f${i}`} fill={at.fill} />;
@@ -223,9 +243,15 @@ function withBlanks(text: string, keyPrefix: string, at?: At): ReactNode {
 }
 
 /** Splits a block's text into runs that share the same inline styles. */
-function renderInline(block: DraftBlock, at?: { block: number; fill: ConsentFill }, fields?: (CheckField | undefined)[] | null): ReactNode {
-  const ranges = (block.inlineStyleRanges ?? []).filter((r) => STYLE_CSS[r.style]);
-  if (!ranges.length && !fields) return withBlanks(block.text, 't', at && { ...at, offset: 0 });
+function renderInline(
+  block: DraftBlock,
+  at?: { block: number; fill: ConsentFill; base?: number },
+  fields?: (CheckField | undefined)[] | null
+): ReactNode {
+  const ranges = (block.inlineStyleRanges ?? []).filter((r) => styleCss(r.style));
+  // `base`: where this text starts in its block's stored text (a column of a row), so a blank finds its entry in the fill plan.
+  const base = at?.base ?? 0;
+  if (!ranges.length && !fields) return withBlanks(block.text, 't', at && { block: at.block, fill: at.fill, offset: base });
   const chars = Array.from(block.text);
   const styleAt = (i: number) =>
     ranges
@@ -248,11 +274,24 @@ function renderInline(block: DraftBlock, at?: { block: number; fill: ConsentFill
     if (last && !last.field && last.styles === styles) last.text += ch;
     else runs.push({ text: ch, styles });
   });
-  const styleOf = (styles: string): CSSProperties => Object.assign({}, ...styles.split(' ').map((s) => STYLE_CSS[s]));
-  let offset = 0;
+  const styleOf = (styles: string): CSSProperties => Object.assign({}, ...styles.split(' ').map(styleCss));
+  let offset = base;
   return runs.map((run, i) => {
-    const runAt = at && { ...at, offset };
+    const runAt = at && { block: at.block, fill: at.fill, offset };
     offset += run.text.length;
+    if (run.field?.type === 'image') {
+      const { src, alt, width } = run.field.image;
+      return (
+        // eslint-disable-next-line @next/next/no-img-element -- the form's own inline picture (data: / https), not an app asset
+        <img
+          key={i}
+          src={src}
+          alt={alt}
+          data-consent-image=""
+          style={{ width, maxWidth: '100%', height: 'auto', display: 'inline-block', verticalAlign: 'middle' }}
+        />
+      );
+    }
     if (run.field) {
       const box = <TickBox type={run.field.type} label={run.field.label} group={run.field.group} />;
       return run.styles ? (
@@ -278,6 +317,41 @@ function renderInline(block: DraftBlock, at?: { block: number; fill: ConsentFill
       <span key={i}>{withBlanks(run.text, `r${i}`, runAt)}</span>
     );
   });
+}
+
+/**
+ * A block laid out as a row of columns: its text split at each tab ("PATIENT SIGNATURE: ____<tab>DATE: CurrentDate", a
+ * letterhead's three columns of names, a footer's two addresses), so what follows a tab starts at the same place on every row -
+ * as the paper form's tab stops / table do. `data.columns`: each column's share of the width ([60, 40]), else equal shares;
+ * `data.verticalAlign`: top / center / bottom (the default - a label next to a signature stays on its line). Each column is a
+ * block of its own text: its slice of the block's styles and entities, `base` its start in the block's text. Same as Summit
+ * Connect (components/patient-wizard/consent-body.tsx columnsOf).
+ */
+type ColumnCell = { block: DraftBlock; base: number };
+function columnsOf(block: DraftBlock): { cells: ColumnCell[]; widths: number[]; valign: 'start' | 'center' | 'end' } | null {
+  if (!block.text.includes('\t') || block.type === 'atomic' || block.type === 'code-block') return null;
+  const cells: ColumnCell[] = [];
+  let start = 0;
+  for (const part of block.text.split('\t')) {
+    const end = start + part.length;
+    const clip = <R extends { offset: number; length: number }>(ranges: R[] | undefined, whole: boolean) =>
+      (ranges ?? []).flatMap((r) => {
+        const from = Math.max(r.offset, start);
+        const to = Math.min(r.offset + r.length, end);
+        if (to <= from || (whole && (r.offset < start || r.offset + r.length > end))) return [];
+        return [{ ...r, offset: from - start, length: to - from }];
+      });
+    cells.push({
+      base: start,
+      // An entity (a tick box, a picture) belongs to the column that holds all of it; a style is cut at the column's edges.
+      block: { ...block, text: part, inlineStyleRanges: clip(block.inlineStyleRanges, false), entityRanges: clip(block.entityRanges, true) }
+    });
+    start = end + 1;
+  }
+  const raw = Array.isArray(block.data?.columns) ? (block.data.columns as unknown[]).map(Number) : [];
+  const widths = raw.length === cells.length && raw.every((w) => Number.isFinite(w) && w > 0) ? raw : cells.map(() => 1);
+  const v = String(block.data?.verticalAlign ?? '').toLowerCase();
+  return { cells, widths, valign: v === 'top' ? 'start' : v === 'center' || v === 'middle' ? 'center' : 'end' };
 }
 
 /** The form's texts as the fill plan reads them: each Draft.js block's text, or the whole text as one. */
@@ -351,6 +425,40 @@ export function ConsentBody({ body, fill }: { body: string; fill?: ConsentFill }
       return;
     }
     flush();
+
+    // A row of columns. data-columns / data-cell: the signed copy's PDF (consentPdf.ts) draws each column in its own share of
+    // the page's width, and puts "Signed By" in the column of its signature (ConsentStep signedFormHtml).
+    const row = columnsOf(block);
+    if (row) {
+      out.push(
+        <div
+          key={key}
+          data-columns={row.widths.join(',')}
+          data-valign={row.valign}
+          style={{
+            marginBottom: 8,
+            display: 'grid',
+            gridTemplateColumns: row.widths.map((w) => `minmax(0, ${w}fr)`).join(' '),
+            columnGap: 16,
+            alignItems: row.valign
+          }}
+        >
+          {row.cells.map((cell, c) => (
+            <div key={c} data-cell="" style={{ textAlign: align ?? 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+              {renderInline(cell.block, fill && { block: i, fill, base: cell.base }, checkFieldsOf(cell.block, draft.entityMap, cell.block.text))}
+            </div>
+          ))}
+        </div>
+      );
+      signatureCaptions(fill, i).forEach((caption, c) =>
+        out.push(
+          <p key={`${key}-sig${c}`} data-signature-caption="" style={{ margin: '0 0 8px', fontSize: '0.8125rem', fontWeight: 700 }}>
+            {caption}
+          </p>
+        )
+      );
+      return;
+    }
 
     // An image the EMR's editor placed in its own block (a letterhead header, an address footer), as the EMR shows it. The
     // signed copy's PDF (consentPdf.ts) draws an <img> as an image of its own.

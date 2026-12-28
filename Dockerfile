@@ -7,7 +7,10 @@ COPY package*.json ./
 RUN npm install --legacy-peer-deps
 
 COPY . .
-RUN npm run build:prod
+ARG BUILD_SCRIPT=build:prod
+ARG NEXT_BASE_PATH=
+ENV NEXT_BASE_PATH=${NEXT_BASE_PATH}
+RUN npm run ${BUILD_SCRIPT}
 
 # Stage 2: Production image
 FROM node:20.18.0-alpine
@@ -24,6 +27,10 @@ COPY --from=builder /ehr_frontend/node_modules ./node_modules
 COPY --from=builder /ehr_frontend/.next ./.next
 COPY --from=builder /ehr_frontend/public ./public
 COPY --from=builder /ehr_frontend/next.config.js ./next.config.js
+
+# basePath for the custom server (server.js reads next.config.js at runtime)
+ARG NEXT_BASE_PATH=
+ENV NEXT_BASE_PATH=${NEXT_BASE_PATH}
 
 # Expose port
 EXPOSE 3000

@@ -216,9 +216,12 @@ function signedFormHtml(content: HTMLElement | null, signature: string, signedBy
     line.append(strong);
     return line;
   };
-  /** The line's paragraph (or other block of the form), so "Signed By: ..." goes on the line after it. */
+  /** The line's paragraph (or other block of the form), so "Signed By: ..." goes on the line after it - in a row of columns
+   * (ConsentBody data-columns: "SIGNATURE: <sig> <tab> DATE: ...") the line after the row, so the date stays level with the
+   * signature, as on screen. */
   const blockOf = (el: Element): Element | null => {
-    for (let b = el.parentElement; b && b !== copy; b = b.parentElement) if (/^(P|LI|BLOCKQUOTE|H[1-6])$/.test(b.tagName) || b.hasAttribute('data-block')) return b;
+    for (let b = el.parentElement; b && b !== copy; b = b.parentElement)
+      if (/^(P|LI|BLOCKQUOTE|H[1-6])$/.test(b.tagName) || b.hasAttribute('data-block') || b.hasAttribute('data-columns')) return b;
     return null;
   };
   const place = (line: Element, src: string, alt: string, caption: string | null) => {

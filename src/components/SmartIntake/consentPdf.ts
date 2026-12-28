@@ -148,6 +148,9 @@ interface PdfParagraph {
   imageWidth?: string;
   /** A blank line of the form: drawn as a gap. */
   isSpacer?: boolean;
+  /** A row of columns (consent-body.tsx data-columns): each column's share of the width, its paragraphs, and how the
+   * columns line up in the row's height. */
+  columns?: { widths: number[]; cells: PdfParagraph[][]; valign: 'start' | 'center' | 'end' };
 }
 
 /** Heading sizes (pt) by Draft.js block type, as the form shows them larger than its text (10pt). */
@@ -257,6 +260,8 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
 
   // ── Parse HTML into paragraph model ──────────────────────────────────
   const paragraphs: PdfParagraph[] = [];
+  /** Where parsed paragraphs go: the form's list, or (while a row's column is parsed) that column's. */
+  let target = paragraphs;
   const BLOCK_TAGS = new Set([
     'p',
     'h1',
@@ -287,6 +292,8 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
       const text = node.textContent ?? '';
       // A space on its own between two parts of a line ("Print Name:" ␣ [field]) is kept, so they don't run together;
       // one before anything on the line is dropped (it's only the markup's own spacing).
+      // A line's first text in a size of its own (a letterhead's large name): the line takes that size.
+      if (para && para.chunks.length === 0 && text.trim() && fontSize !== para.fontSize) para.fontSize = fontSize;
       if (para && (text.trim() || (/^[  ]+$/.test(text) && para.chunks.length > 0)))
         para.chunks.push({ text, bold, italic, underline });
       return para;
@@ -314,11 +321,41 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     if (/text-decoration[^;]*underline/.test(sa)) isUnderline = true;
     const alignMatch = /text-align:(left|center|right|justify)/.exec(sa);
     if (alignMatch) elAlign = alignMatch[1] === 'center' ? 'center' : alignMatch[1] === 'right' ? 'right' : 'left';
+    // A size of its own ("fontsize-20" on the form: font-size:20pt).
+    const sizeMatch = /font-size:([\d.]+)pt/.exec(sa);
+    if (sizeMatch) fSize = parseFloat(sizeMatch[1]) || fSize;
+
+    // A row of columns (consent-body.tsx): each column's paragraphs parsed on their own, drawn side by side.
+    if (el.hasAttribute('data-columns')) {
+      if (para && para.chunks.length > 0) target.push(para);
+      const cellEls = Array.from(el.children).filter((c) => c.hasAttribute('data-cell'));
+      const raw = (el.getAttribute('data-columns') ?? '').split(',').map(Number);
+      const widths = raw.length === cellEls.length && raw.every((w) => w > 0) ? raw : cellEls.map(() => 1);
+      const v = el.getAttribute('data-valign');
+      const cells: PdfParagraph[][] = [];
+      const outer = target;
+      for (const cellEl of cellEls) {
+        target = [];
+        const rest = parseNode(cellEl, isBold, isItalic, fSize, elAlign, null, isUnderline);
+        if (rest && rest.chunks.length > 0) target.push(rest);
+        cells.push(target);
+      }
+      target = outer;
+      if (cells.length)
+        target.push({
+          chunks: [],
+          fontSize: fSize,
+          align: elAlign,
+          isHeading: false,
+          columns: { widths, cells, valign: v === 'start' || v === 'center' ? v : 'end' }
+        });
+      return null;
+    }
 
     // A blank line of the form: a gap in the PDF too.
     if (el.hasAttribute('data-spacer')) {
-      if (para && para.chunks.length > 0) paragraphs.push(para);
-      paragraphs.push({ chunks: [], fontSize: fSize, align: elAlign, isHeading: false, isSpacer: true });
+      if (para && para.chunks.length > 0) target.push(para);
+      target.push({ chunks: [], fontSize: fSize, align: elAlign, isHeading: false, isSpacer: true });
       return null;
     }
     // A heading block of the form: its size (the screen's heading classes don't reach the PDF).
@@ -351,7 +388,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     }
 
     if (tag === 'br') {
-      if (para && para.chunks.length > 0) paragraphs.push(para);
+      if (para && para.chunks.length > 0) target.push(para);
       return { chunks: [], fontSize: fSize, align: elAlign, isHeading: false };
     }
     if (tag === 'img' && el.hasAttribute('data-inline-signature')) {
@@ -366,8 +403,8 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     if (tag === 'img') {
       const src = el.getAttribute('src') ?? '';
       if (src) {
-        if (para && para.chunks.length > 0) paragraphs.push(para);
-        paragraphs.push({
+        if (para && para.chunks.length > 0) target.push(para);
+        target.push({
           chunks: [],
           fontSize: fSize,
           align: elAlign,
@@ -410,7 +447,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     let currentPara = para;
     if (isBlock) {
       if (currentPara && currentPara.chunks.length > 0)
-        paragraphs.push(currentPara);
+        target.push(currentPara);
       currentPara = { chunks: [], fontSize: fSize, align: elAlign, isHeading };
     }
     el.childNodes.forEach((child) => {
@@ -426,7 +463,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     });
     if (isBlock) {
       if (currentPara && currentPara.chunks.length > 0)
-        paragraphs.push(currentPara);
+        target.push(currentPara);
       return null;
     }
     return currentPara;
@@ -442,7 +479,9 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     paragraphs.push(activePara as PdfParagraph);
 
   // Inline signatures: loaded and sized first (keeping their proportions, never larger than their own size at 96 dpi).
-  for (const p of paragraphs)
+  const everyParagraph = (list: PdfParagraph[]): PdfParagraph[] =>
+    list.flatMap((p) => (p.columns ? [p, ...p.columns.cells.flatMap(everyParagraph)] : [p]));
+  for (const p of everyParagraph(paragraphs))
     for (const c of p.chunks) {
       const f = c.field;
       if (f?.type !== 'signature' || !f.src) continue;
@@ -461,6 +500,8 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
   // Drawn at scale k (1 = as designed): text, signatures and spacing k times their size, so a form that runs a few lines
   // onto another page can be drawn a little tighter and fit on one page fewer (see the end).
   let y = 0;
+  /** Set while a row's columns are measured on the scratch document: pictures aren't drawn there (only their size counts). */
+  let measuring = false;
   const render = async (k: number) => {
     pdf = newDoc();
     const gap = (mm: number) => mm * k * k;
@@ -485,7 +526,9 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           ? 'italic'
           : 'normal';
       pdf.setFont('helvetica', style);
-      return pdf.getTextWidth(sanitizeForPDF(word));
+      // Without kerning, as pdf.text draws it: getTextWidth applies the font's kerning pairs (PA, AT, Yo...), so a word
+      // such as "PATIENT" measured a little short and the space after it was drawn over ("PATIENTSIGNATURE:").
+      return (pdf.getStringUnitWidth(sanitizeForPDF(word), { kerning: {} }) * pdf.getFontSize()) / pdf.internal.scaleFactor;
     };
 
     // Underlined text: a thin line just under the baseline `y`, `w` wide from x.
@@ -497,7 +540,9 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     };
 
     // ── Render paragraphs ─────────────────────────────────────────────────
-    for (const p of paragraphs) {
+    /** One paragraph of the form, drawn into the column [left, left + width] (the page's text width, or a column of a row of
+     * columns). `breaks`: whether it may start a new page (a column of a row may not — the row is kept on one page). */
+    const drawPara = async (p: PdfParagraph, left: number, width: number, breaks: boolean): Promise<void> => {
       // An image in the form (the patient's signature, a letterhead logo): fitted inside a 60 x 20 mm box keeping its own
       // proportions — a fixed 60 x 18 box stretched signatures out of shape — and never drawn larger than its own size
       // (96 dpi), so a small signature isn't blown up into thick, blocky strokes. It starts a little below the text above it.
@@ -508,7 +553,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         const img = await loadImage(p.imageDataUrl);
         let drawW = MAX_W;
         let drawH = 18;
-        let x = margin;
+        let x = left;
         if (p.imageWidth && img && img.width > 0 && img.height > 0) {
           // A letterhead / footer picture of the form: as wide on the page as on the form (its share of the text's width, or
           // its own size), no taller than a page, placed as the form aligns it.
@@ -516,37 +561,37 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           const ratio = img.width / img.height;
           const share = p.imageWidth.endsWith('%') ? Math.min(1, parseFloat(p.imageWidth) / 100) : NaN;
           drawW = Number.isFinite(share) && share > 0
-            ? usableW * share
-            : Math.min(usableW, (parseFloat(p.imageWidth) || img.width) * pxToMm);
+            ? width * share
+            : Math.min(width, (parseFloat(p.imageWidth) || img.width) * pxToMm);
           drawH = drawW / ratio;
           const maxH = (contentBottom - contentTop) * 0.6;
           if (drawH > maxH) {
             drawH = maxH;
             drawW = drawH * ratio;
           }
-          x = p.align === 'center' ? margin + (usableW - drawW) / 2 : p.align === 'right' ? margin + usableW - drawW : margin;
+          x = p.align === 'center' ? left + (width - drawW) / 2 : p.align === 'right' ? left + width - drawW : left;
         } else if (img && img.width > 0 && img.height > 0) {
           const pxToMm = 25.4 / 96;
           const ratio = img.width / img.height;
           drawW = Math.min(MAX_W, MAX_H * ratio, img.width * pxToMm);
           drawH = drawW / ratio;
         }
-        if (y + GAP + drawH + 4 > contentBottom) {
+        if (breaks && y + GAP + drawH + 4 > contentBottom) {
           pdf.addPage();
           y = contentTop + 4;
         }
         try {
-          pdf.addImage(img?.dataUrl ?? p.imageDataUrl, img ? 'JPEG' : 'PNG', x, y + GAP, drawW, drawH);
+          if (!measuring) pdf.addImage(img?.dataUrl ?? p.imageDataUrl, img ? 'JPEG' : 'PNG', x, y + GAP, drawW, drawH);
           y += GAP + drawH + 4;
         } catch {
           y += 4;
         }
-        continue;
+        return;
       }
 
       if (p.isSpacer) {
         y += gap(SPACER_GAP);
-        continue;
+        return;
       }
 
       const fullText = p.chunks
@@ -556,12 +601,12 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
       // A line of only fields (a fill-in blank, a tick box) has no text but is still drawn.
       if (!fullText && !p.chunks.some((c) => c.field)) {
         y += gap(2);
-        continue;
+        return;
       }
 
       // Skip duplicate title (already rendered above)
       if (fullText.toLowerCase() === formData.Title.trim().toLowerCase())
-        continue;
+        return;
 
       const fSize = (p.fontSize ?? 10) * k;
 
@@ -572,10 +617,10 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         pdf.setFont('helvetica', 'bold');
         const xPos =
           p.align === 'center'
-            ? pageW / 2
+            ? left + width / 2
             : p.align === 'right'
-            ? pageW - margin
-            : margin;
+            ? left + width
+            : left;
         const align =
           p.align === 'center'
             ? 'center'
@@ -585,9 +630,9 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         // An underlined heading (every word of it underlined on the form) keeps its underline.
         const textChunks = p.chunks.filter((c) => c.text.trim());
         const headingUnderlined = textChunks.length > 0 && textChunks.every((c) => c.underline);
-        const lines = pdf.splitTextToSize(sanitizeForPDF(fullText), usableW);
+        const lines = pdf.splitTextToSize(sanitizeForPDF(fullText), width);
         for (const line of lines) {
-          if (y + fSize * 0.45 > contentBottom) {
+          if (breaks && y + fSize * 0.45 > contentBottom) {
             pdf.addPage();
             y = contentTop + 4;
           }
@@ -601,7 +646,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           y += fSize * 0.5;
         }
         y += gap(PARA_GAP);
-        continue;
+        return;
       }
 
       // Normal paragraph — word-level tokens for mixed bold/italic inline
@@ -655,7 +700,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
       for (const token of tokens) {
         if (token.field) {
           const fw = fieldWidth(token.field, token.bold, token.italic);
-          if (currentLineWidth + fw > usableW && currentLine.length > 0) {
+          if (currentLineWidth + fw > width && currentLine.length > 0) {
             while (currentLine.length > 0 && /^\s+$/.test(currentLine[currentLine.length - 1].word)) currentLine.pop();
             lines.push(currentLine);
             currentLine = [];
@@ -673,7 +718,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           continue;
         }
         const ww = getWordWidth(token.word, token.bold, token.italic);
-        if (currentLineWidth + ww > usableW && currentLine.length > 0) {
+        if (currentLineWidth + ww > width && currentLine.length > 0) {
           while (
             currentLine.length > 0 &&
             /^\s+$/.test(currentLine[currentLine.length - 1].word)
@@ -742,7 +787,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         const sigH = Math.max(0, ...rLine.map((w) => (w.field?.type === 'signature' ? (w.field.h ?? 0) * k : 0)));
         const raise = sigH > 0 ? Math.max(0, sigH / 2 + textMid - lineH * 0.7) : 0;
         const drop = sigH > 0 ? Math.max(0, sigH / 2 - textMid - lineH * 0.6) : 0;
-        if (y + raise + lineH > contentBottom) {
+        if (breaks && y + raise + lineH > contentBottom) {
           pdf.addPage();
           y = contentTop + 4;
         }
@@ -777,7 +822,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
               ? 'italic'
               : 'normal';
           pdf.setFont('helvetica', fontStyle);
-          const xAnchor = p.align === 'center' ? pageW / 2 : pageW - margin;
+          const xAnchor = p.align === 'center' ? left + width / 2 : left + width;
           pdf.text(lineText, xAnchor, y, { align: p.align });
           // A centered / right-aligned line is drawn as one piece: underlined when all of its words are.
           const lineWords = rLine.filter((w) => !w.field && w.word.trim());
@@ -786,7 +831,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
             drawUnderline(p.align === 'center' ? xAnchor - pdf.getTextWidth(lineText) / 2 : xAnchor - pdf.getTextWidth(lineText), w, fSize);
           }
         } else {
-          let xCursor = margin;
+          let xCursor = left;
           for (const w of rLine) {
             if (w.field?.type === 'blank') {
               // Filled in: just its value. Left empty: a line to write on. Either way it takes the field's full width, so the
@@ -808,7 +853,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
               const f = w.field;
               if (f.src && f.w && f.h) {
                 try {
-                  pdf.addImage(f.src, 'JPEG', xCursor + 1, y - textMid - (f.h * k) / 2, f.w * k, f.h * k);
+                  if (!measuring) pdf.addImage(f.src, 'JPEG', xCursor + 1, y - textMid - (f.h * k) / 2, f.w * k, f.h * k);
                 } catch {
                   /* an unreadable image is left out; the rest of the line is drawn */
                 }
@@ -847,6 +892,61 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         y += lineH + drop;
       }
       y += gap(PARA_GAP);
+    };
+
+    /** A row of columns (consent-body.tsx data-columns: a signature next to its date, a letterhead's columns of names): each
+     * column drawn in its share of the width, the row kept on one page and as tall as its tallest column, the others aligned
+     * in it (top / center / bottom). Measured first on a scratch document, so nothing is drawn twice on the page. */
+    const scratch = newDoc();
+    const drawRow = async (p: PdfParagraph) => {
+      const row = p.columns!;
+      const GAP_X = 4;
+      const total = row.widths.reduce((a, b) => a + b, 0) || 1;
+      const avail = usableW - GAP_X * (row.cells.length - 1);
+      const lefts: number[] = [];
+      const widths: number[] = [];
+      let x = margin;
+      for (const w of row.widths) {
+        lefts.push(x);
+        widths.push((avail * w) / total);
+        x += (avail * w) / total + GAP_X;
+      }
+      const drawCell = async (c: number) => {
+        for (const cp of row.cells[c]) await drawPara(cp, lefts[c], widths[c], false);
+      };
+      const y0 = y;
+      const page = pdf;
+      pdf = scratch;
+      measuring = true;
+      const heights: number[] = [];
+      try {
+        for (let c = 0; c < row.cells.length; c++) {
+          y = y0;
+          await drawCell(c);
+          heights.push(y - y0);
+        }
+      } finally {
+        pdf = page;
+        measuring = false;
+      }
+      const rowH = Math.max(0, ...heights);
+      y = y0;
+      if (y + rowH > contentBottom && y > contentTop + 8) {
+        pdf.addPage();
+        y = contentTop + 4;
+      }
+      const top = y;
+      for (let c = 0; c < row.cells.length; c++) {
+        const spare = rowH - heights[c];
+        y = top + (row.valign === 'center' ? spare / 2 : row.valign === 'end' ? spare : 0);
+        await drawCell(c);
+      }
+      y = top + rowH;
+    };
+
+    for (const p of paragraphs) {
+      if (p.columns) await drawRow(p);
+      else await drawPara(p, margin, usableW, true);
     }
 
     // ── Header + footer on every page ────────────────────────────────────
@@ -865,7 +965,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
   const pages = await render(1);
   if (pages > 1) {
     let fitted = false;
-    for (const k of [0.95, 0.9, 0.85]) {
+    for (const k of [0.95, 0.9, 0.85, 0.8, 0.75]) {
       if ((await render(k)) < pages) {
         fitted = true;
         break;

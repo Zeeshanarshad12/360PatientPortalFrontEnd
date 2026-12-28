@@ -108,6 +108,7 @@
     "dev": "next",
     "build": "next build",
     "build:qa": "env-cmd -f .env.qa yarn build",
+    "build:QA-Linux": "env-cmd -f .env.QA-Linux yarn build",
     "build:pre": "env-cmd -f .env.pre yarn build",
     "build:prod": "env-cmd -f .env.prod yarn build",
     "build:demo": "env-cmd -f .env.demo yarn build",

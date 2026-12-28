@@ -89,7 +89,7 @@ const SOMEONE_ELSE = /witness|provider|doctor|physician|practitioner|clinician|c
 /** The label just before a blank ("Signature of Patient:"…): the text after the previous blank or sentence. A sentence ends
  * at ". " (not every dot), so "D.O.B." stays whole. */
 function lastSegment(text: string): string {
-  return (text.split(/\bInput[A-Z][A-Za-z0-9]*\b|_{3,}|[;\n]|\.\s/).pop() ?? "").trim();
+  return (text.split(/\bInput[A-Z][A-Za-z0-9]*\b|_{3,}|[;\n\t]|\.\s/).pop() ?? "").trim();
 }
 
 /** "Signature of Patient, Parent, or Legal Guardian:", "Patient Signature:" — but not "Date Signed:" or a witness's. */
