@@ -528,7 +528,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
       pdf.setFont('helvetica', style);
       // Without kerning, as pdf.text draws it: getTextWidth applies the font's kerning pairs (PA, AT, Yo...), so a word
       // such as "PATIENT" measured a little short and the space after it was drawn over ("PATIENTSIGNATURE:").
-      return (pdf.getStringUnitWidth(sanitizeForPDF(word), { kerning: {} }) * pdf.getFontSize()) / pdf.internal.scaleFactor;
+      return (pdf.getStringUnitWidth(sanitizeForPDF(word), { kerning: {} }) * pdf.internal.getFontSize()) / pdf.internal.scaleFactor;
     };
 
     // Underlined text: a thin line just under the baseline `y`, `w` wide from x.
