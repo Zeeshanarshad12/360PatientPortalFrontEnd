@@ -148,9 +148,27 @@ interface PdfParagraph {
   imageWidth?: string;
   /** A blank line of the form: drawn as a gap. */
   isSpacer?: boolean;
+  /** Ends at a line break inside its paragraph (<br>: a letterhead's list of names, an address): the next line follows it
+   * without the gap between paragraphs. */
+  softBreak?: boolean;
+  /** An empty line of its paragraph (a line break first in it, or right after another): one line's height. */
+  blankLine?: boolean;
+  /** Its text's colour of its own (a letterhead in grey: the form's "color-rgb(...)" style), else black. */
+  color?: [number, number, number];
   /** A row of columns (consent-body.tsx data-columns): each column's share of the width, its paragraphs, and how the
    * columns line up in the row's height. */
   columns?: { widths: number[]; cells: PdfParagraph[][]; valign: 'start' | 'center' | 'end' };
+}
+
+/** An element's own text colour ("color: rgb(r, g, b)" / "color: #rrggbb" - the form's "color-..." style), as RGB. */
+function cssColor(style: string): [number, number, number] | undefined {
+  const s = style.toLowerCase().replace(/\s+/g, '');
+  const rgb = /(?:^|;)color:rgba?\((\d{1,3}),(\d{1,3}),(\d{1,3})/.exec(s);
+  if (rgb) return [Number(rgb[1]), Number(rgb[2]), Number(rgb[3])];
+  const hex = /(?:^|;)color:#([0-9a-f]{6}|[0-9a-f]{3})(?:;|$)/.exec(s);
+  if (!hex) return undefined;
+  const h = hex[1].length === 3 ? hex[1].replace(/./g, (x) => x + x) : hex[1];
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
 }
 
 /** Heading sizes (pt) by Draft.js block type, as the form shows them larger than its text (10pt). */
@@ -275,7 +293,9 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     'blockquote'
   ]);
 
-  const parseNode = (
+  // The colour of the text being read: an element with a colour of its own sets it for everything inside it (parseNode).
+  let ink: [number, number, number] | undefined;
+  const parseNodeInner = (
     node: Node,
     bold: boolean,
     italic: boolean,
@@ -294,6 +314,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
       // one before anything on the line is dropped (it's only the markup's own spacing).
       // A line's first text in a size of its own (a letterhead's large name): the line takes that size.
       if (para && para.chunks.length === 0 && text.trim() && fontSize !== para.fontSize) para.fontSize = fontSize;
+      if (para && para.chunks.length === 0 && text.trim()) para.color = ink;
       if (para && (text.trim() || (/^[  ]+$/.test(text) && para.chunks.length > 0)))
         para.chunks.push({ text, bold, italic, underline });
       return para;
@@ -388,7 +409,16 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     }
 
     if (tag === 'br') {
-      if (para && para.chunks.length > 0) target.push(para);
+      if (para && para.chunks.length > 0) {
+        para.softBreak = true;
+        target.push(para);
+      } else {
+        // A line left empty on the form (a column starting with a line break, so its next line sits level with the
+        // picture beside it; two breaks in a row): kept as an empty line, not dropped.
+        const before = el.previousSibling;
+        if (!before || before.nodeName === 'BR' || (before.nodeType === Node.TEXT_NODE && !before.textContent))
+          target.push({ chunks: [], fontSize: fSize, align: elAlign, isHeading: false, blankLine: true, softBreak: true });
+      }
       return { chunks: [], fontSize: fSize, align: elAlign, isHeading: false };
     }
     if (tag === 'img' && el.hasAttribute('data-inline-signature')) {
@@ -469,6 +499,18 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     return currentPara;
   };
 
+  const parseNode: typeof parseNodeInner = (node, ...rest) => {
+    const c = node.nodeType === Node.ELEMENT_NODE ? cssColor((node as Element).getAttribute('style') ?? '') : undefined;
+    if (!c) return parseNodeInner(node, ...rest);
+    const outer = ink;
+    ink = c;
+    try {
+      return parseNodeInner(node, ...rest);
+    } finally {
+      ink = outer;
+    }
+  };
+
   const parser = new DOMParser();
   const doc = parser.parseFromString(cleanedHTML, 'text/html');
   let activePara: PdfParagraph | null = null;
@@ -532,9 +574,11 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     };
 
     // Underlined text: a thin line just under the baseline `y`, `w` wide from x.
+    /** The colour of the paragraph being drawn (drawPara), for its underlines too. */
+    let inkLine: [number, number, number] | undefined;
     const drawUnderline = (x: number, w: number, fSize: number) => {
       if (w <= 0) return;
-      pdf.setDrawColor(30, 30, 30);
+      pdf.setDrawColor(...(inkLine ?? ([30, 30, 30] as [number, number, number])));
       pdf.setLineWidth(Math.max(0.18, fSize * 0.02));
       pdf.line(x, y + fSize * 0.08, x + w, y + fSize * 0.08);
     };
@@ -542,7 +586,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
     // ── Render paragraphs ─────────────────────────────────────────────────
     /** One paragraph of the form, drawn into the column [left, left + width] (the page's text width, or a column of a row of
      * columns). `breaks`: whether it may start a new page (a column of a row may not — the row is kept on one page). */
-    const drawPara = async (p: PdfParagraph, left: number, width: number, breaks: boolean): Promise<void> => {
+    const drawParaInner = async (p: PdfParagraph, left: number, width: number, breaks: boolean): Promise<void> => {
       // An image in the form (the patient's signature, a letterhead logo): fitted inside a 60 x 20 mm box keeping its own
       // proportions — a fixed 60 x 18 box stretched signatures out of shape — and never drawn larger than its own size
       // (96 dpi), so a small signature isn't blown up into thick, blocky strokes. It starts a little below the text above it.
@@ -591,6 +635,10 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
 
       if (p.isSpacer) {
         y += gap(SPACER_GAP);
+        return;
+      }
+      if (p.blankLine) {
+        y += (p.fontSize ?? 10) * k * 0.5;
         return;
       }
 
@@ -645,7 +693,7 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
           }
           y += fSize * 0.5;
         }
-        y += gap(PARA_GAP);
+        y += p.softBreak ? 0 : gap(PARA_GAP);
         return;
       }
 
@@ -891,7 +939,20 @@ export const generateFormattedPDF = async (formData: ConsentPdfForm, htmlContent
         }
         y += lineH + drop;
       }
-      y += gap(PARA_GAP);
+      y += p.softBreak ? 0 : gap(PARA_GAP);
+    };
+
+    // A paragraph in a colour of its own (a grey letterhead): its text and underlines in it, then back to black.
+    const drawPara = async (p: PdfParagraph, left: number, width: number, breaks: boolean): Promise<void> => {
+      if (!p.color) return drawParaInner(p, left, width, breaks);
+      pdf.setTextColor(...p.color);
+      inkLine = p.color;
+      try {
+        await drawParaInner(p, left, width, breaks);
+      } finally {
+        pdf.setTextColor(0, 0, 0);
+        inkLine = undefined;
+      }
     };
 
     /** A row of columns (consent-body.tsx data-columns: a signature next to its date, a letterhead's columns of names): each

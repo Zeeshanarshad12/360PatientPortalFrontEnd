@@ -133,11 +133,34 @@ const STYLE_CSS: Record<string, CSSProperties> = {
   STRIKETHROUGH: { textDecoration: 'line-through' }
 };
 
+const COLOR_STYLE = /^color-(rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}\s*(?:,\s*[\d.]+\s*)?\)|#[0-9a-f]{3}(?:[0-9a-f]{3})?)$/i;
+
 /** An inline style's CSS: the ones above, or "fontsize-<points>" (a letterhead's large name, its small print) as that many
  * points - the signed copy's PDF (consentPdf.ts) reads the same size off the span. */
 function styleCss(style: string): CSSProperties | undefined {
   const size = /^fontsize-(\d{1,2}(?:\.\d)?)$/i.exec(style);
-  return size ? { fontSize: `${size[1]}pt` } : STYLE_CSS[style];
+  if (size) return { fontSize: `${size[1]}pt` };
+  // "color-rgb(127,127,127)" / "color-#7f7f7f" (the EHR editor's colour picker): a letterhead in grey, as on the paper form.
+  const color = COLOR_STYLE.exec(style);
+  return color ? { color: color[1] } : STYLE_CSS[style];
+}
+
+/** A text set wholly in one size of its own ("fontsize-6": a letterhead's columns of names): that size, for the paragraph or
+ * column around it, so its lines are spaced for it. Small print inside a normal-size paragraph keeps each line as tall as the
+ * form's own text, which spread a letterhead's names out far more than on the paper form. (Summit Connect's consent-body.tsx.) */
+function ownSize(block: DraftBlock): CSSProperties | undefined {
+  const sizes = (block.inlineStyleRanges ?? []).filter((r) => /^fontsize-/i.test(r.style));
+  if (!sizes.length) return undefined;
+  let size: string | undefined;
+  for (let i = 0; i < block.text.length; i++) {
+    if (!block.text[i].trim()) continue;
+    const at = new Set(sizes.filter((r) => i >= r.offset && i < r.offset + r.length).map((r) => r.style.toLowerCase()));
+    const only = at.size === 1 ? [...at][0] : undefined;
+    if (!only || (size && only !== size)) return undefined;
+    size = only;
+  }
+  const css = size ? styleCss(size) : undefined;
+  return css?.fontSize ? { fontSize: css.fontSize, lineHeight: 1.3 } : undefined;
 }
 
 /** A block's text with its soft line breaks ("\n" - one Draft.js block on several lines: an address) as <br>s. */
@@ -444,7 +467,7 @@ export function ConsentBody({ body, fill }: { body: string; fill?: ConsentFill }
           }}
         >
           {row.cells.map((cell, c) => (
-            <div key={c} data-cell="" style={{ textAlign: align ?? 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            <div key={c} data-cell="" style={{ textAlign: align ?? 'left', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', ...ownSize(cell.block) }}>
               {renderInline(cell.block, fill && { block: i, fill, base: cell.base }, checkFieldsOf(cell.block, draft.entityMap, cell.block.text))}
             </div>
           ))}
@@ -499,7 +522,7 @@ export function ConsentBody({ body, fill }: { body: string; fill?: ConsentFill }
       );
     } else {
       out.push(
-        <p key={key} style={{ margin: '0 0 8px', whiteSpace: 'pre-wrap', ...style }}>
+        <p key={key} style={{ margin: '0 0 8px', whiteSpace: 'pre-wrap', ...style, ...ownSize(block) }}>
           {content}
         </p>
       );
